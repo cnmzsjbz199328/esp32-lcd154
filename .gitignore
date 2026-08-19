@@ -26,3 +26,6 @@ tmp/
 # 不是源码交付物，换一台机器/换一次探测就该重新生成。
 tools/.xiaozhi_probe_state.json
 
+# 本地 agent/harness 会话状态（如调度任务锁文件），随进程产生，不是项目内容。
+.claude/
+

@@ -33,6 +33,8 @@
 #include "ecosystem_ble.h"
 #include "nvs_settings.h"
 #include "imu.h"
+#include "xiaozhi_activation.h"
+#include "xiaozhi_ws_session.h"
 
 // boards/touch_lcd_154/demo_gravity.cpp -- no header, same forward-declare
 // style src/main.cpp already uses for it.
@@ -54,12 +56,14 @@ enum class Page {
     AboutModal,
     GravityDemo,
     Dashboard,
+    XiaozhiAi,
 };
 
 enum HomeItem {
     HOME_SETTINGS = 0,
     HOME_GRAVITY,
     HOME_DASHBOARD,
+    HOME_XIAOZHI,
     HOME_ITEM_COUNT,
 };
 
@@ -79,6 +83,10 @@ int s_settings_focus = 0;
 uint8_t s_brightness = 100;
 uint8_t s_volume = 75;
 bool s_need_redraw = true;
+XzActivationResult s_xz_activation = XzActivationResult::Pending;
+XzWsResult s_xz_ws = XzWsResult::Idle;
+bool s_xz_ws_started = false;
+bool s_xz_handshake_ok = false;
 
 enum class WifiPhase { List, Password, Connecting };
 constexpr int kWifiScanMax = 8;  // 240x240 has plenty of room
@@ -186,6 +194,7 @@ void render_home() {
     draw_list_row(20, "Settings", s_home_focus == HOME_SETTINGS);
     draw_list_row(40, "Gravity Ball Demo", s_home_focus == HOME_GRAVITY);
     draw_list_row(60, "Dashboard", s_home_focus == HOME_DASHBOARD);
+    draw_list_row(80, "XiaoZhi AI", s_home_focus == HOME_XIAOZHI);
     draw_footer("KEY:open BOOT:move");
 }
 
@@ -391,6 +400,66 @@ void render_dashboard() {
     draw_footer("KEY hold: back");
 }
 
+void render_xiaozhi() {
+    lcd.fillScreen(TFT_BLACK);
+    draw_header("XiaoZhi AI");
+
+    if (s_xz_activation == XzActivationResult::NeedsBinding) {
+        lcd.setTextColor(TFT_YELLOW, TFT_BLACK);
+        lcd.setCursor(4, 24);
+        lcd.print("Bind code:");
+        lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+        lcd.setCursor(4, 44);
+        lcd.print(xiaozhi_activation_code());
+        lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+        lcd.setCursor(4, 72);
+        lcd.print("Open xiaozhi.me");
+        lcd.setCursor(4, 88);
+        lcd.print("/console/agents");
+        lcd.setCursor(4, 112);
+        lcd.print("Then wait for binding");
+    } else if (s_xz_activation == XzActivationResult::Error) {
+        lcd.setTextColor(TFT_RED, TFT_BLACK);
+        lcd.setCursor(4, 28);
+        lcd.print("Activation error");
+        lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+        lcd.setCursor(4, 48);
+        lcd.print(xiaozhi_activation_error());
+    } else if (s_xz_handshake_ok) {
+        lcd.setTextColor(TFT_GREEN, TFT_BLACK);
+        lcd.setCursor(4, 28);
+        lcd.print("Connected");
+        lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+        lcd.setCursor(4, 48);
+        lcd.print("hello handshake OK");
+        lcd.setCursor(4, 68);
+        lcd.print("Session closed");
+    } else if (s_xz_ws == XzWsResult::Error) {
+        lcd.setTextColor(TFT_RED, TFT_BLACK);
+        lcd.setCursor(4, 28);
+        lcd.print("WebSocket error");
+        lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+        lcd.setCursor(4, 48);
+        lcd.print(xiaozhi_ws_error());
+    } else if (s_xz_activation == XzActivationResult::Pending &&
+               WiFi.status() != WL_CONNECTED) {
+        lcd.setTextColor(TFT_YELLOW, TFT_BLACK);
+        lcd.setCursor(4, 28);
+        lcd.print("WiFi not connected");
+        lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+        lcd.setCursor(4, 48);
+        lcd.print("Configure WiFi first");
+    } else {
+        lcd.setTextColor(TFT_YELLOW, TFT_BLACK);
+        lcd.setCursor(4, 28);
+        lcd.print(s_xz_activation == XzActivationResult::Activated
+                      ? "Connecting..."
+                      : "Activating...");
+    }
+
+    draw_footer("KEY hold: back");
+}
+
 void render(void) {
     switch (s_page) {
         case Page::Home:       render_home(); break;
@@ -399,6 +468,7 @@ void render(void) {
         case Page::AboutModal: render_about_modal(); break;
         case Page::GravityDemo: break;  // demo_gravity.cpp owns its own screen
         case Page::Dashboard:  render_dashboard(); break;
+        case Page::XiaozhiAi:  render_xiaozhi(); break;
     }
     s_need_redraw = false;
 }
@@ -425,6 +495,13 @@ void dispatch_key(const char* key, const char* char_val = "") {
                     if (!bsp_demo_gravity_active()) bsp_demo_gravity_toggle();
                 } else if (s_home_focus == HOME_DASHBOARD) {
                     s_page = Page::Dashboard;
+                } else if (s_home_focus == HOME_XIAOZHI) {
+                    xiaozhi_ws_abort();
+                    s_xz_activation = XzActivationResult::Pending;
+                    s_xz_ws = XzWsResult::Idle;
+                    s_xz_ws_started = false;
+                    s_xz_handshake_ok = false;
+                    s_page = Page::XiaozhiAi;
                 }
             }
             break;
@@ -525,6 +602,16 @@ void dispatch_key(const char* key, const char* char_val = "") {
             if (strcmp(key, "back") == 0) s_page = Page::Home;
             break;
 
+        case Page::XiaozhiAi:
+            if (strcmp(key, "back") == 0) {
+                // Always abort, including after a completed handshake: this
+                // makes leaving the page safe for every transient substate.
+                xiaozhi_ws_abort();
+                s_xz_ws_started = false;
+                s_page = Page::Home;
+            }
+            break;
+
         case Page::GravityDemo:
             // KEY hold also exits (BOOT-toggle, the demo's own original
             // convention, is handled directly in poll_local_buttons()/
@@ -591,6 +678,33 @@ void poll_local_buttons(void) {
     key_prev = key_now;
 }
 
+void xiaozhi_poll() {
+    const XzActivationResult old_activation = s_xz_activation;
+    const XzWsResult old_ws = s_xz_ws;
+    const bool old_handshake = s_xz_handshake_ok;
+
+    if (!s_xz_ws_started) {
+        s_xz_activation = xiaozhi_activation_step();
+        if (s_xz_activation == XzActivationResult::Activated) {
+            xz::WebsocketConfig config{};
+            if (xz::get_websocket_config(config)) {
+                xiaozhi_ws_begin(config);
+                s_xz_ws_started = true;
+            }
+        }
+    }
+
+    if (s_xz_ws_started) {
+        s_xz_ws = xiaozhi_ws_step();
+        if (s_xz_ws == XzWsResult::HandshakeOk) s_xz_handshake_ok = true;
+    }
+
+    if (s_xz_activation != old_activation || s_xz_ws != old_ws ||
+        s_xz_handshake_ok != old_handshake) {
+        s_need_redraw = true;
+    }
+}
+
 }  // namespace
 
 // ---- BLE remote hooks (extern "C", weak-symbol overrides) --------------
@@ -655,6 +769,10 @@ void bsp_interactive_test_step(void) {
     if (s_page == Page::GravityDemo) {
         bsp_demo_gravity_step();
         return;  // demo owns the screen every frame; skip render() below
+    }
+
+    if (s_page == Page::XiaozhiAi) {
+        xiaozhi_poll();
     }
 
     if (s_page == Page::Dashboard) {
