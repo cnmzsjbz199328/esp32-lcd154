@@ -34,6 +34,20 @@
 用的 **PlatformIO + Arduino 框架**（`platformio.ini` 的 `[env:touch_lcd_154]`
 没有 `framework = arduino, espidf` 混合声明）下不是开箱即用的。
 
+**旁证（2026-08-19 补查）**：Waveshare 官方本板示例仓库
+`waveshareteam/ESP32-S3-Touch-LCD-1.54` 里，凡是带音频/AI 会话的例子
+（`examples/ESP32-S3-Touch-LCD-1.54-demo/ESP-IDF-5.5.1/06_esp-brookesia`，
+Espressif 官方 ESP-Brookesia AI Agent 框架，对接的是 Coze 而非小智）都单独
+放在 `ESP-IDF-5.5.1/` 目录下，跟 `Arduino-3.2.0/` 那批基础外设例程
+（LCD/按键/IMU/SD/纯音频播放）分得很清楚——**没有一个 Arduino 版的 AI-agent
+例子**，只有一个不含唤醒词/AEC 的 `10_esp_sr` Arduino 示例。这跟本节判断
+的方向一致，不是新结论，但降低了"是不是我们没找对 Arduino 库"的疑虑。
+顺带一提：该仓库的 ESP-IDF BSP 组件（`components/esp32_s3_touch_lcd_1_54/`）
+文件头注释写的是"ESP32-S3-TOUCH-LCD-1_85C-v2"、`BSP_CAPS_IMU` 也错标成
+0——官方素材本身也有复制粘贴留下的错漏，不能免检照抄；但**引脚定义部分
+经过与本仓库 `bsp_pins.h` 逐项比对，LCD/Touch/I2C/I2S/SD 全部一致，无
+冲突**，说明本仓库自己反推验证出来的引脚表没有走弯路。
+
 `cardputer-adv` 反而是纯 ESP-IDF（`idf.py build`），语音管线落地阻力更小。
 但 Phase 1 完全不需要碰这件事——激活/绑定/WebSocket JSON 帧是纯网络层，
 Arduino 框架下用 `WiFiClientSecure` + 一个 WebSocket 客户端库就能做，
