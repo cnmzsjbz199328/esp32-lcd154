@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "author": "esp32_test repo",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "id": "esp32",
+      "type": "board-esp32-s3-devkitc-1",
+      "top": 0,
+      "left": 0,
+      "attrs": { "serialInterface": "USB_SERIAL_JTAG" }
+    }
+  ],
+  "connections": []
+}

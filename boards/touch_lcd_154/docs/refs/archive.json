@@ -1,0 +1,126 @@
+{
+ "board": "touch_lcd_154",
+ "archive_dir": "archive/touch_lcd_154",
+ "_comment": [
+  "原件仓的被跟踪清单。archive/ 本身不入库（见 .gitignore），本文件负责让它可重建、可校验。",
+  "python tools/harvest_pdf.py --verify <board>    校验本地原件与本清单是否一致",
+  "python tools/harvest_pdf.py --fetch  <board>    按 url 重下缺失项",
+  "python tools/harvest_pdf.py --manifest <board>  收录新放进去的文件（保留已填的 url/note/kind）",
+  "kind=download：可自动重下，sha256 应当一致。",
+  "kind=print：浏览器打印出来的，只能人工重新打印，且 sha256 一定不同 —— 打印不是确定性过程。"
+ ],
+ "files": [
+  {
+   "file": "CST816S_Datasheet_EN.pdf",
+   "bytes": 860974,
+   "sha256": "d9c644a9280c9b49ee5ccdb58be187564a244f4d5e01294a9f4ed601a8bdad7e",
+   "url": "https://files.waveshare.com/wiki/common/CST816S_Datasheet_EN.pdf",
+   "note": "触摸控制器手册。印出 7-bit 从机地址 0x15，为实机观测到的 0x15 提供一手背书",
+   "kind": "download"
+  },
+  {
+   "file": "CST816S_register_declaration.pdf",
+   "bytes": 66813,
+   "sha256": "696d3517c7c21ea575f4cd63b6debc20727b74ef1b5188ecdf23bec6b5867b43",
+   "url": "https://files.waveshare.com/wiki/common/CST816S_register_declaration.pdf",
+   "note": "触摸寄存器声明书。含 ChipID@0xA7 / ProjID@0xA8 / FwVersion@0xA9，但未印出 ChipID 期望值",
+   "kind": "download"
+  },
+  {
+   "file": "ES7210-datasheet.pdf",
+   "bytes": 778043,
+   "sha256": "2928a1e361e8f549b189e596c766630a19a18e5a6f196702f3e153bccc20fce1",
+   "url": "https://files.waveshare.com/wiki/common/ES7210-datasheet.pdf",
+   "note": "录音 ADC。11 页，是产品简介不是寄存器手册 —— 无寄存器表、无 chip-id、无从机地址",
+   "kind": "download"
+  },
+  {
+   "file": "ES8311.DS.pdf",
+   "bytes": 729315,
+   "sha256": "be42a2cb09093378feaccf55c227be579edc5a17786a11cc34254ea91264538a",
+   "url": "https://files.waveshare.com/wiki/common/ES8311.DS.pdf",
+   "note": "放音编解码器手册。REGISTER 0XFD/0XFE 是 chip-id 期望值 0x83/0x11 的一手来源",
+   "kind": "download"
+  },
+  {
+   "file": "ESP32-S3-LCD-1.54-Schematic.pdf",
+   "bytes": 773345,
+   "sha256": "3f551b71e2e80eaa4a766f3aa6cba623332554068524e42df629a51835c87102",
+   "kind": "download",
+   "url": "https://files.waveshare.com/wiki/ESP32-S3-Touch-LCD-1.54/ESP32-S3-LCD-1.54-Schematic.pdf",
+   "note": "官方原理图，本板引脚一手真值。同一份已按 SOURCE_HARVESTING §5.1 入库到 docs/refs/，此处登记是为了 --fetch 可重建"
+  },
+  {
+   "file": "wiki-01-main.pdf",
+   "bytes": 2345578,
+   "sha256": "5e3d3cc2ee76821ab57a873bcbe26e3dde1313b6d457d7f58921bb7a1916c3b0",
+   "kind": "print",
+   "url": "https://docs.waveshare.com/ESP32-S3-Touch-LCD-1.54",
+   "note": "Wiki 主页打印件"
+  },
+  {
+   "file": "QMI8658C.pdf",
+   "bytes": 2851772,
+   "sha256": "5518afa3ec3a5c3b05148c9d16c26bebfc34658b01f2099e7c80fb36ac30a305",
+   "url": "https://files.waveshare.com/wiki/common/QMI8658C.pdf",
+   "note": "六轴 IMU 手册（QST, Rev 0.6, 63 页，是真手册不是产品简介）。Table 23 印出 WHO_AM_I@0x00 期望值 0x05；Table 7 印出 ±8g → 4096 LSB/g。⚠️ REVISION_ID 手册自相矛盾（Table 20 作 0x68、Table 23 作 0x79，实机 0x7C），不可用作身份判据，见 SOURCES §4.12",
+   "kind": "download"
+  },
+  {
+   "file": "wiki-02-ai-application-tutorial.pdf",
+   "bytes": 233730,
+   "sha256": "5d56c423459c4891181416bc44778473de5e751b3ce7e880a0ba705782f2a1de",
+   "kind": "print",
+   "url": "https://docs.waveshare.com/ESP32-S3-Touch-LCD-1.54/ESP32-AI-Tutorials",
+   "note": "AI 应用教程子页打印件"
+  },
+  {
+   "file": "wiki-03-firmware-flashing-and-erasing.pdf",
+   "bytes": 469482,
+   "sha256": "dc4cf08d419b70ddcbf898425f46d445a4f5561715d8c5b9b4efaaf839ea6170",
+   "kind": "print",
+   "url": "https://docs.waveshare.com/ESP32-S3-Touch-LCD-1.54/Firmware-Flashing",
+   "note": "固件烧录与擦除子页打印件"
+  },
+  {
+   "file": "wiki-04-resources.pdf",
+   "bytes": 74214,
+   "sha256": "3667f07e6115c18fd336748b2cd9fad6c083122391572a8a58ee78dcdefd35b0",
+   "kind": "print",
+   "url": "https://docs.waveshare.com/ESP32-S3-Touch-LCD-1.54/Resources-And-Documents",
+   "note": "资源与文档子页打印件（含原理图 PDF 直链）"
+  },
+  {
+   "file": "wiki-05-user-guide.pdf",
+   "bytes": 6099780,
+   "sha256": "d19c711d88e276fd8268a7dd176d7b88b15f99553c56746cef68f8f2f15ce9f8",
+   "kind": "print",
+   "url": "https://docs.waveshare.com/ESP32-S3-Touch-LCD-1.54/User-Guide",
+   "note": "用户指南子页打印件"
+  },
+  {
+   "file": "wiki-06-working-with-arduino.pdf",
+   "bytes": 1748392,
+   "sha256": "9f2333060e3b433615f6a3964aa1357d0ff1957a2972a2a520dbb16f97d8d726",
+   "kind": "print",
+   "url": "https://docs.waveshare.com/ESP32-S3-Touch-LCD-1.54/Development-Environment-Setup-Arduino",
+   "note": "Arduino 开发环境指南打印件"
+  },
+  {
+   "file": "wiki-07-working-with-esp-idf.pdf",
+   "bytes": 8478629,
+   "sha256": "ce0139066b2cebc7f192ad7c55117544daca71da1512f999dd28553d12d46f5e",
+   "kind": "print",
+   "url": "https://docs.waveshare.com/ESP32-S3-Touch-LCD-1.54/Development-Environment-Setup-ESP-IDF",
+   "note": "ESP-IDF 开发环境指南打印件"
+  },
+  {
+   "file": "wiki-08-xiaozhi-ai-application-tutorial.pdf",
+   "bytes": 1925249,
+   "sha256": "9323211ade5c8e5c35d9a024e277f118016b5c9db0dc543bd3ec516d2ce8ecb9",
+   "kind": "print",
+   "url": "https://docs.waveshare.com/ESP32-S3-Touch-LCD-1.54/XiaoZhi_AI",
+   "note": "小智 AI 应用教程打印件"
+  }
+ ]
+}

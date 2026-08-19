@@ -1,0 +1,677 @@
+// touch_lcd_154 background-selftest + Settings-screen + BLE-remote-control app.
+//
+// Ports the amoled_206/lcd_085/epaper_154 pattern to this board. Closest in
+// shape to lcd_085 (same immediate-draw LovyanGFX model, BSP_UI_REALTIME=1,
+// same WiFi scan/list/char-password-box design, same real
+// bsp_selftest_count() About page) -- the two differences worth calling out:
+//   - 240x240 screen (vs lcd_085's 128x128): rows are roomier, no need for
+//     lcd_085's tight-budget compact layout.
+//   - This board already had a real, well-documented diagnostic tool wired
+//     to BOOT (boards/touch_lcd_154/demo_gravity.cpp -- the touch+IMU
+//     gravity-ball tool that's the only judged proof the IMU axis mapping
+//     is correct, see that file's header comment). Adding
+//     BSP_INTERACTIVE_LAUNCHER means bsp_interactive_test_active() is now
+//     permanently true, so loop()'s old `#if BSP_DEMO_GRAVITY` BOOT-edge
+//     block (src/main.cpp) becomes unreachable exactly the same way the
+//     PWR-power-off code did (see src/main.cpp's fix history) -- so this
+//     file absorbs it as a second Home entry instead of silently orphaning
+//     it. The demo's own toggle()/step() functions are unchanged; this file
+//     only decides when they get called.
+//
+// Standard Input Equivalence Principle (docs/BLE_INPUT_AND_UI_ROADMAP.md
+// §0.2): both the local 2-button fallback (BOOT/KEY -- PWR is reserved
+// repo-wide for long-press power-off, src/main.cpp) and the BLE remote path
+// funnel through the same dispatch_key() transition function.
+#include <Arduino.h>
+#include <string.h>
+#include <WiFi.h>
+#include <ArduinoJson.h>
+
+#include "bsp.h"
+#include "display.h"
+#include "audio.h"
+#include "ecosystem_ble.h"
+#include "nvs_settings.h"
+#include "imu.h"
+
+// boards/touch_lcd_154/demo_gravity.cpp -- no header, same forward-declare
+// style src/main.cpp already uses for it.
+bool bsp_demo_gravity_active(void);
+void bsp_demo_gravity_toggle(void);
+void bsp_demo_gravity_step(void);
+
+// boards/touch_lcd_154/board.cpp -- no header for these either
+// (selftest.cpp forward-declares the same trio the same way).
+uint32_t bsp_battery_mv(void);
+int      bsp_battery_level(void);
+
+namespace {
+
+enum class Page {
+    Home,
+    Settings,
+    WifiModal,
+    AboutModal,
+    GravityDemo,
+    Dashboard,
+};
+
+enum HomeItem {
+    HOME_SETTINGS = 0,
+    HOME_GRAVITY,
+    HOME_DASHBOARD,
+    HOME_ITEM_COUNT,
+};
+
+constexpr uint32_t DASHBOARD_REFRESH_MS = 500;
+
+enum SettingsItem {
+    SET_WIFI = 0,
+    SET_BRIGHTNESS,
+    SET_VOLUME,
+    SET_ABOUT,
+    SET_ITEM_COUNT,
+};
+
+Page s_page = Page::Home;
+int s_home_focus = 0;
+int s_settings_focus = 0;
+uint8_t s_brightness = 100;
+uint8_t s_volume = 75;
+bool s_need_redraw = true;
+
+enum class WifiPhase { List, Password, Connecting };
+constexpr int kWifiScanMax = 8;  // 240x240 has plenty of room
+
+struct WifiScanEntry {
+    char ssid[33];
+    bool secure;
+};
+
+WifiPhase     s_wifi_phase = WifiPhase::List;
+bool          s_wifi_scanning = false;
+WifiScanEntry s_wifi_scan[kWifiScanMax];
+int           s_wifi_scan_count = 0;
+int           s_wifi_scan_selected = 0;
+char          s_wifi_selected_ssid[33] = "";
+char          s_wifi_password_plain[64] = "";  // plaintext by design -- board's own screen, not a remote UI
+
+uint32_t s_wifi_connect_started_ms = 0;
+constexpr uint32_t WIFI_CONNECT_POLL_MS = 400;
+constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 15000;
+
+enum class WifiConnectResult { Connecting, Connected, Failed };
+char s_wifi_fail_reason[24] = "";
+
+WifiConnectResult wifi_connect_result() {
+    const wl_status_t st = WiFi.status();
+    if (st == WL_CONNECTED) return WifiConnectResult::Connected;
+    if (st == WL_NO_SSID_AVAIL) {
+        strncpy(s_wifi_fail_reason, "network not found", sizeof(s_wifi_fail_reason) - 1);
+        return WifiConnectResult::Failed;
+    }
+    if (st == WL_CONNECT_FAILED) {
+        strncpy(s_wifi_fail_reason, "rejected (bad pass?)", sizeof(s_wifi_fail_reason) - 1);
+        return WifiConnectResult::Failed;
+    }
+    if (millis() - s_wifi_connect_started_ms > WIFI_CONNECT_TIMEOUT_MS) {
+        strncpy(s_wifi_fail_reason, "timeout", sizeof(s_wifi_fail_reason) - 1);
+        return WifiConnectResult::Failed;
+    }
+    return WifiConnectResult::Connecting;
+}
+
+void wifi_start_scan() {
+    WiFi.mode(WIFI_STA);
+    WiFi.scanNetworks(/*async=*/true);
+    s_wifi_scanning = true;
+    s_wifi_phase = WifiPhase::List;
+    s_wifi_scan_count = 0;
+    s_wifi_scan_selected = 0;
+}
+
+void wifi_poll_scan() {
+    if (!s_wifi_scanning) return;
+    const int n = WiFi.scanComplete();
+    if (n == WIFI_SCAN_RUNNING) return;
+    if (n == WIFI_SCAN_FAILED) {
+        s_wifi_scanning = false;
+        s_need_redraw = true;
+        return;
+    }
+    s_wifi_scan_count = n < kWifiScanMax ? n : kWifiScanMax;
+    for (int i = 0; i < s_wifi_scan_count; i++) {
+        strncpy(s_wifi_scan[i].ssid, WiFi.SSID(i).c_str(), sizeof(s_wifi_scan[i].ssid) - 1);
+        s_wifi_scan[i].ssid[sizeof(s_wifi_scan[i].ssid) - 1] = '\0';
+        s_wifi_scan[i].secure = WiFi.encryptionType(i) != WIFI_AUTH_OPEN;
+    }
+    WiFi.scanDelete();
+    s_wifi_scanning = false;
+    s_wifi_scan_selected = 0;
+    s_need_redraw = true;
+}
+
+// ---- rendering helpers -------------------------------------------------
+
+void draw_header(const char* title) {
+    lcd.fillRect(0, 0, lcd.width(), 16, TFT_NAVY);
+    lcd.setTextColor(TFT_WHITE, TFT_NAVY);
+    lcd.setCursor(4, 4);
+    lcd.setTextSize(1);
+    lcd.print(title);
+    lcd.drawFastHLine(0, 16, lcd.width(), TFT_DARKGREY);
+}
+
+void draw_footer(const char* hint) {
+    const int y = lcd.height() - 14;
+    lcd.fillRect(0, y, lcd.width(), 14, TFT_BLACK);
+    lcd.drawFastHLine(0, y, lcd.width(), TFT_DARKGREY);
+    lcd.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    lcd.setCursor(4, y + 3);
+    lcd.print(hint);
+}
+
+void draw_list_row(int y, const char* label, bool focused) {
+    const int h = 18;
+    lcd.fillRect(0, y, lcd.width(), h, focused ? TFT_DARKGREEN : TFT_BLACK);
+    lcd.setTextColor(focused ? TFT_WHITE : TFT_LIGHTGREY, focused ? TFT_DARKGREEN : TFT_BLACK);
+    lcd.setCursor(4, y + 4);
+    lcd.print(focused ? "> " : "  ");
+    lcd.print(label);
+}
+
+void render_home() {
+    lcd.fillScreen(TFT_BLACK);
+    draw_header("touch_lcd_154");
+    draw_list_row(20, "Settings", s_home_focus == HOME_SETTINGS);
+    draw_list_row(40, "Gravity Ball Demo", s_home_focus == HOME_GRAVITY);
+    draw_list_row(60, "Dashboard", s_home_focus == HOME_DASHBOARD);
+    draw_footer("KEY:open BOOT:move");
+}
+
+void render_settings() {
+    lcd.fillScreen(TFT_BLACK);
+    draw_header("Settings");
+
+    char line[32];
+    snprintf(line, sizeof(line), "WiFi: %s",
+             WiFi.status() == WL_CONNECTED ? "connected" : "not set");
+    draw_list_row(18, line, s_settings_focus == SET_WIFI);
+
+    snprintf(line, sizeof(line), "Brightness: %u%%", s_brightness);
+    draw_list_row(37, line, s_settings_focus == SET_BRIGHTNESS);
+
+    snprintf(line, sizeof(line), "Volume: %u%%", s_volume);
+    draw_list_row(56, line, s_settings_focus == SET_VOLUME);
+
+    draw_list_row(75, "About & HW Diag", s_settings_focus == SET_ABOUT);
+
+    draw_footer("KEY:sel hold:back  L/R:adjust");
+}
+
+void draw_wifi_connect_status() {
+    const int y = s_wifi_password_plain[0] ? 90 : 66;
+    lcd.fillRect(0, y, lcd.width(), 16, TFT_BLACK);
+    lcd.setCursor(4, y);
+
+    switch (wifi_connect_result()) {
+        case WifiConnectResult::Connected:
+            lcd.setTextColor(TFT_GREEN, TFT_BLACK);
+            lcd.print("Connected! ");
+            lcd.print(WiFi.localIP().toString());
+            break;
+        case WifiConnectResult::Failed:
+            lcd.setTextColor(TFT_RED, TFT_BLACK);
+            lcd.print("Failed: ");
+            lcd.print(s_wifi_fail_reason);
+            break;
+        case WifiConnectResult::Connecting:
+            lcd.setTextColor(TFT_YELLOW, TFT_BLACK);
+            lcd.print("Connecting...");
+            break;
+    }
+}
+
+void render_wifi_modal() {
+    lcd.fillScreen(TFT_BLACK);
+    draw_header("WiFi Setup");
+
+    if (s_wifi_phase == WifiPhase::List) {
+        if (s_wifi_scanning) {
+            lcd.setTextColor(TFT_YELLOW, TFT_BLACK);
+            lcd.setCursor(4, 40);
+            lcd.print("Scanning...");
+        } else if (s_wifi_scan_count == 0) {
+            lcd.setTextColor(TFT_DARKGREY, TFT_BLACK);
+            lcd.setCursor(4, 40);
+            lcd.print("No networks found");
+            lcd.setCursor(4, 56);
+            lcd.print("KEY: rescan");
+        } else {
+            for (int i = 0; i < s_wifi_scan_count; i++) {
+                char line[32];
+                snprintf(line, sizeof(line), "%s%s", s_wifi_scan[i].ssid,
+                         s_wifi_scan[i].secure ? " *" : "");
+                draw_list_row(18 + i * 18, line, i == s_wifi_scan_selected);
+            }
+        }
+        draw_footer(s_wifi_scan_count > 0 ? "KEY:sel hold:back" : "KEY:scan hold:back");
+        return;
+    }
+
+    if (s_wifi_phase == WifiPhase::Password) {
+        lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+        lcd.setCursor(4, 22);
+        lcd.print("SSID:");
+        lcd.setCursor(4, 34);
+        lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+        lcd.print(s_wifi_selected_ssid);
+
+        lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+        lcd.setCursor(4, 60);
+        lcd.print("Password:");
+
+        // Live text box built on input.key (char/backspace), not input.text
+        // -- see file header for the Standard Input Equivalence rationale.
+        lcd.drawRect(2, 74, lcd.width() - 4, 20, TFT_DARKGREY);
+        lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+        lcd.setCursor(6, 80);
+        lcd.print(s_wifi_password_plain);
+        lcd.print("_");
+
+        draw_footer("Enter:connect hold:back");
+        return;
+    }
+
+    // Connecting / result
+    lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    lcd.setCursor(4, 22);
+    lcd.print("SSID:");
+    lcd.setCursor(4, 34);
+    lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+    lcd.print(s_wifi_selected_ssid);
+
+    if (s_wifi_password_plain[0]) {
+        lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+        lcd.setCursor(4, 58);
+        lcd.print("Pass:");
+        lcd.setCursor(4, 70);
+        lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+        lcd.print(s_wifi_password_plain);
+    }
+
+    draw_wifi_connect_status();
+    draw_footer("KEY hold: back");
+}
+
+void render_about_modal() {
+    lcd.fillScreen(TFT_BLACK);
+    draw_header("About & HW Diag");
+
+    lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+    lcd.setCursor(4, 22);
+    lcd.print(bsp_version_string());
+
+    lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    lcd.setCursor(4, 44);
+    lcd.print("Selftest:");
+
+    char line[32];
+    const int pass = bsp_selftest_count(BSP_SELFTEST_PASS);
+    const int warn = bsp_selftest_count(BSP_SELFTEST_WARN);
+    const int fail = bsp_selftest_count(BSP_SELFTEST_FAIL);
+    snprintf(line, sizeof(line), "%d PASS", pass);
+    lcd.setTextColor(TFT_GREEN, TFT_BLACK);
+    lcd.setCursor(4, 62);
+    lcd.print(line);
+    snprintf(line, sizeof(line), "%d WARN", warn);
+    lcd.setTextColor(warn > 0 ? TFT_YELLOW : TFT_DARKGREY, TFT_BLACK);
+    lcd.setCursor(4, 78);
+    lcd.print(line);
+    snprintf(line, sizeof(line), "%d FAIL", fail);
+    lcd.setTextColor(fail > 0 ? TFT_RED : TFT_DARKGREY, TFT_BLACK);
+    lcd.setCursor(4, 94);
+    lcd.print(line);
+
+    draw_footer("KEY hold: back");
+}
+
+// Standalone status page: everything on it is read straight from this
+// board's own peripherals (battery ADC, IMU, WiFi, selftest tally) --
+// nothing here depends on a BLE peer being attached. The one line that
+// does (`BLE: connected`) is read through ecp_ble_connected(), a thin
+// getConnectedCount()>0 wrapper (lib/ecosystem_ble) added alongside this
+// app; it reflects live link state the same way regardless of whether the
+// value is polled from this Home entry or forwarded to a remote client via
+// state.get -- there's no separate "remote" code path to keep in sync with.
+void render_dashboard() {
+    lcd.fillScreen(TFT_BLACK);
+    draw_header("Dashboard");
+
+    char line[40];
+
+    lcd.setTextColor(ecp_ble_connected() ? TFT_GREEN : TFT_DARKGREY, TFT_BLACK);
+    lcd.setCursor(4, 20);
+    lcd.print(ecp_ble_connected() ? "BLE: connected" : "BLE: waiting...");
+
+    lcd.setTextColor(WiFi.status() == WL_CONNECTED ? TFT_GREEN : TFT_DARKGREY, TFT_BLACK);
+    lcd.setCursor(4, 36);
+    lcd.print(WiFi.status() == WL_CONNECTED ? "WiFi: connected" : "WiFi: not set");
+
+    snprintf(line, sizeof(line), "Battery: %umV (%d%%)", bsp_battery_mv(), bsp_battery_level());
+    lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+    lcd.setCursor(4, 52);
+    lcd.print(line);
+
+    bsp_imu_raw_t imu{};
+    const bool imu_ok = bsp_imu_ready() && bsp_imu_read(&imu);
+    lcd.setTextColor(imu_ok ? TFT_WHITE : TFT_DARKGREY, TFT_BLACK);
+    lcd.setCursor(4, 68);
+    if (imu_ok) {
+        snprintf(line, sizeof(line), "Acc: %d %d %d", imu.ax, imu.ay, imu.az);
+    } else {
+        snprintf(line, sizeof(line), "Acc: n/a");
+    }
+    lcd.print(line);
+
+    const uint32_t up_s = millis() / 1000;
+    snprintf(line, sizeof(line), "Uptime: %um %02us", up_s / 60, up_s % 60);
+    lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    lcd.setCursor(4, 84);
+    lcd.print(line);
+
+    snprintf(line, sizeof(line), "Selftest: %d/%d/%d P/W/F",
+              bsp_selftest_count(BSP_SELFTEST_PASS),
+              bsp_selftest_count(BSP_SELFTEST_WARN),
+              bsp_selftest_count(BSP_SELFTEST_FAIL));
+    lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    lcd.setCursor(4, 100);
+    lcd.print(line);
+
+    draw_footer("KEY hold: back");
+}
+
+void render(void) {
+    switch (s_page) {
+        case Page::Home:       render_home(); break;
+        case Page::Settings:   render_settings(); break;
+        case Page::WifiModal:  render_wifi_modal(); break;
+        case Page::AboutModal: render_about_modal(); break;
+        case Page::GravityDemo: break;  // demo_gravity.cpp owns its own screen
+        case Page::Dashboard:  render_dashboard(); break;
+    }
+    s_need_redraw = false;
+}
+
+// ---- state machine -------------------------------------------------
+void dispatch_key(const char* key, const char* char_val = "") {
+    const Page old_page = s_page;
+    const int old_focus = s_settings_focus;
+    const int old_home_focus = s_home_focus;
+    const uint8_t old_brightness = s_brightness;
+    const uint8_t old_volume = s_volume;
+
+    switch (s_page) {
+        case Page::Home:
+            if (strcmp(key, "down") == 0) {
+                s_home_focus = (s_home_focus + 1) % HOME_ITEM_COUNT;
+            } else if (strcmp(key, "up") == 0) {
+                s_home_focus = (s_home_focus + HOME_ITEM_COUNT - 1) % HOME_ITEM_COUNT;
+            } else if (strcmp(key, "enter") == 0) {
+                if (s_home_focus == HOME_SETTINGS) {
+                    s_page = Page::Settings;
+                } else if (s_home_focus == HOME_GRAVITY) {
+                    s_page = Page::GravityDemo;
+                    if (!bsp_demo_gravity_active()) bsp_demo_gravity_toggle();
+                } else if (s_home_focus == HOME_DASHBOARD) {
+                    s_page = Page::Dashboard;
+                }
+            }
+            break;
+
+        case Page::Settings:
+            if (strcmp(key, "down") == 0) {
+                s_settings_focus = (s_settings_focus + 1) % SET_ITEM_COUNT;
+            } else if (strcmp(key, "up") == 0) {
+                s_settings_focus = (s_settings_focus + SET_ITEM_COUNT - 1) % SET_ITEM_COUNT;
+            } else if (strcmp(key, "left") == 0) {
+                if (s_settings_focus == SET_BRIGHTNESS && s_brightness >= 10) {
+                    s_brightness -= 10;
+                    bsp_display_set_brightness(s_brightness);
+                } else if (s_settings_focus == SET_VOLUME && s_volume >= 10) {
+                    s_volume -= 10;
+                    bsp_audio_set_volume(s_volume);
+                }
+            } else if (strcmp(key, "right") == 0) {
+                if (s_settings_focus == SET_BRIGHTNESS && s_brightness <= 90) {
+                    s_brightness += 10;
+                    bsp_display_set_brightness(s_brightness);
+                } else if (s_settings_focus == SET_VOLUME && s_volume <= 90) {
+                    s_volume += 10;
+                    bsp_audio_set_volume(s_volume);
+                }
+            } else if (strcmp(key, "enter") == 0) {
+                if (s_settings_focus == SET_WIFI) {
+                    s_page = Page::WifiModal;
+                    wifi_start_scan();
+                } else if (s_settings_focus == SET_BRIGHTNESS) {
+                    s_brightness = (uint8_t)((s_brightness + 10) % 110);
+                    bsp_display_set_brightness(s_brightness);
+                } else if (s_settings_focus == SET_VOLUME) {
+                    s_volume = (uint8_t)((s_volume + 10) % 110);
+                    bsp_audio_set_volume(s_volume);
+                } else if (s_settings_focus == SET_ABOUT) {
+                    s_page = Page::AboutModal;
+                }
+            } else if (strcmp(key, "back") == 0) {
+                s_page = Page::Home;
+            }
+            break;
+
+        case Page::WifiModal:
+            s_need_redraw = true;
+            if (strcmp(key, "back") == 0) {
+                if (s_wifi_phase == WifiPhase::List) {
+                    s_page = Page::Settings;
+                } else {
+                    s_wifi_phase = WifiPhase::List;
+                    ecp_ble_notify_state_now();
+                }
+            } else if (s_wifi_phase == WifiPhase::List) {
+                if (strcmp(key, "down") == 0) {
+                    if (s_wifi_scan_count > 0) s_wifi_scan_selected = (s_wifi_scan_selected + 1) % s_wifi_scan_count;
+                } else if (strcmp(key, "up") == 0) {
+                    if (s_wifi_scan_count > 0) s_wifi_scan_selected = (s_wifi_scan_selected + s_wifi_scan_count - 1) % s_wifi_scan_count;
+                } else if (strcmp(key, "enter") == 0) {
+                    if (s_wifi_scan_count == 0 && !s_wifi_scanning) {
+                        wifi_start_scan();
+                    } else if (s_wifi_scan_count > 0) {
+                        const WifiScanEntry& entry = s_wifi_scan[s_wifi_scan_selected];
+                        strncpy(s_wifi_selected_ssid, entry.ssid, sizeof(s_wifi_selected_ssid) - 1);
+                        s_wifi_selected_ssid[sizeof(s_wifi_selected_ssid) - 1] = '\0';
+                        if (entry.secure) {
+                            s_wifi_phase = WifiPhase::Password;
+                            s_wifi_password_plain[0] = '\0';
+                            ecp_ble_notify_state_now();
+                        } else {
+                            s_wifi_password_plain[0] = '\0';
+                            WiFi.begin(s_wifi_selected_ssid);
+                            ecp::settings::set_wifi_credentials(s_wifi_selected_ssid, "");
+                            s_wifi_phase = WifiPhase::Connecting;
+                            s_wifi_connect_started_ms = millis();
+                        }
+                    }
+                }
+            } else if (s_wifi_phase == WifiPhase::Password) {
+                const size_t len = strlen(s_wifi_password_plain);
+                if (strcmp(key, "char") == 0 && char_val[0] != '\0' && len < sizeof(s_wifi_password_plain) - 1) {
+                    strncat(s_wifi_password_plain, char_val, 1);
+                } else if (strcmp(key, "backspace") == 0 && len > 0) {
+                    s_wifi_password_plain[len - 1] = '\0';
+                } else if (strcmp(key, "enter") == 0) {
+                    WiFi.begin(s_wifi_selected_ssid, s_wifi_password_plain);
+                    ecp::settings::set_wifi_credentials(s_wifi_selected_ssid, s_wifi_password_plain);
+                    s_wifi_phase = WifiPhase::Connecting;
+                    s_wifi_connect_started_ms = millis();
+                }
+            }
+            break;
+
+        case Page::AboutModal:
+            if (strcmp(key, "back") == 0) s_page = Page::Settings;
+            break;
+
+        case Page::Dashboard:
+            if (strcmp(key, "back") == 0) s_page = Page::Home;
+            break;
+
+        case Page::GravityDemo:
+            // KEY hold also exits (BOOT-toggle, the demo's own original
+            // convention, is handled directly in poll_local_buttons()/
+            // bsp_remote_key_event below since it maps to a different key
+            // than the rest of this state machine uses).
+            if (strcmp(key, "back") == 0) {
+                if (bsp_demo_gravity_active()) bsp_demo_gravity_toggle();
+                s_page = Page::Home;
+            }
+            break;
+    }
+
+    if (s_page != old_page || s_settings_focus != old_focus ||
+        s_home_focus != old_home_focus ||
+        s_brightness != old_brightness || s_volume != old_volume) {
+        s_need_redraw = true;
+    }
+}
+
+// ---- local 2-button fallback -------------------------------------------
+// PWR is reserved repo-wide for long-press power-off (src/main.cpp).
+//   BOOT tap   -> "down" on Home/Settings/WiFi-list; on GravityDemo, BOOT
+//                 instead exits the demo directly (matches the demo's own
+//                 pre-existing convention, boards/touch_lcd_154/demo_gravity.cpp,
+//                 rather than repurposing it as "down" mid-demo).
+//   KEY tap    -> "enter"
+//   KEY hold   -> "back"
+constexpr uint32_t KEY_HOLD_MS = 600;
+constexpr uint32_t DEBOUNCE_MS = 30;
+
+void poll_local_buttons(void) {
+    static bool boot_prev = false;
+    static uint32_t boot_edge_at = 0;
+    const bool boot_now = bsp_button_pressed(BSP_BTN_BOOT);
+    if (boot_now != boot_prev && millis() - boot_edge_at > DEBOUNCE_MS) {
+        boot_edge_at = millis();
+        boot_prev = boot_now;
+        if (boot_now) {
+            if (s_page == Page::GravityDemo) {
+                if (bsp_demo_gravity_active()) bsp_demo_gravity_toggle();
+                s_page = Page::Home;
+                s_need_redraw = true;
+            } else {
+                dispatch_key("down");
+            }
+        }
+    }
+
+    static bool key_prev = false;
+    static uint32_t key_down_at = 0;
+    static bool key_back_fired = false;
+    const bool key_now = bsp_button_pressed(BSP_BTN_A);
+    if (key_now && !key_prev) {
+        key_down_at = millis();
+        key_back_fired = false;
+    }
+    if (key_now && !key_back_fired && millis() - key_down_at > KEY_HOLD_MS) {
+        dispatch_key("back");
+        key_back_fired = true;
+    }
+    if (!key_now && key_prev && !key_back_fired) {
+        dispatch_key("enter");
+    }
+    key_prev = key_now;
+}
+
+}  // namespace
+
+// ---- BLE remote hooks (extern "C", weak-symbol overrides) --------------
+// bsp_remote_imu_event is intentionally NOT implemented here even though
+// BSP_CAP_INPUT_REMOTE_IMU=1 is declared: this board's gravity-ball demo
+// already reads its own physical IMU directly (bsp_imu_read(), the point of
+// the demo per its own file header is judging *this board's* onboard IMU
+// axis mapping) -- blending in BLE-forwarded tilt from a remote peer would
+// muddy exactly the thing the demo exists to test. The capability macro
+// predates this round's work (declared before amoled_206's pattern existed
+// here) and is left as-is; it just isn't consumed by this file.
+
+extern "C" void bsp_remote_key_event(const char* key, const char* event, const char* char_val) {
+    if (strcmp(event, "press") != 0 && strcmp(event, "down") != 0) return;
+    dispatch_key(key, char_val);
+}
+
+extern "C" void bsp_remote_volume_event(uint8_t volume) {
+    s_volume = volume;
+    bsp_audio_set_volume(s_volume);
+    s_need_redraw = true;
+}
+
+extern "C" void bsp_app_state_json(JsonObject& app) {
+    // Kept to just 2 fields (matches amoled_206/lcd_085/epaper_154): this
+    // board's overall state.get payload (wifi/battery/settings/app combined)
+    // sits close to ecosystem_ble.cpp's 256-byte notify limit -- a 3rd field
+    // here (home_focus) pushed a real run over it (268 B), truncating the
+    // notify and hanging tools/ble_protocol_regression.py on state.get.
+    app["page"] = (int)s_page;
+    app["settings_focus"] = s_settings_focus;
+}
+
+extern "C" void bsp_text_prompt_state(JsonObject& state) {
+    if (s_page != Page::WifiModal || s_wifi_phase != WifiPhase::Password) return;
+    JsonObject prompt = state["text_prompt"].to<JsonObject>();
+    prompt["session"] = "wifi.password";
+    prompt["label"] = s_wifi_selected_ssid;
+    prompt["password"] = true;
+}
+
+// ---- launcher entry points, called generically from src/main.cpp -------
+// (gated there on BSP_INTERACTIVE_LAUNCHER, defined for this board in
+// bsp_caps.h).
+
+bool bsp_interactive_test_active(void) {
+    return true;
+}
+
+void bsp_interactive_test_step(void) {
+    poll_local_buttons();
+    if (s_page == Page::WifiModal && s_wifi_scanning) wifi_poll_scan();
+
+    if (s_page == Page::WifiModal && s_wifi_phase == WifiPhase::Connecting) {
+        static uint32_t last_poll = 0;
+        if (millis() - last_poll > WIFI_CONNECT_POLL_MS) {
+            last_poll = millis();
+            draw_wifi_connect_status();
+        }
+    }
+
+    if (s_page == Page::GravityDemo) {
+        bsp_demo_gravity_step();
+        return;  // demo owns the screen every frame; skip render() below
+    }
+
+    if (s_page == Page::Dashboard) {
+        // Live values (battery/IMU/BLE link/uptime), so this page redraws
+        // on a timer even with no key event, unlike every other page here.
+        static uint32_t last_refresh = 0;
+        if (millis() - last_refresh > DASHBOARD_REFRESH_MS) {
+            last_refresh = millis();
+            s_need_redraw = true;
+        }
+    }
+
+    if (s_need_redraw) render();
+}
+
+void bsp_interactive_test_show_launcher(void) {
+    s_page = Page::Home;
+    s_need_redraw = true;
+    render();
+}

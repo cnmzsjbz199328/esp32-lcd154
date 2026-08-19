@@ -1,0 +1,24 @@
+.pio
+compile_commands.json
+__pycache__/
+
+# 官方资料原件仓（wiki PDF、示例包、数据手册）。体积大、可按 URL 重新取得，
+# 因此不入库；但每块板的 boards/<id>/docs/refs/archive.json 是**被跟踪的清单**，
+# 记着文件名、字节数、sha256 与下载 URL。
+#   python tools/harvest_pdf.py --verify <board_id>    校验本地原件是否与清单一致
+#   python tools/harvest_pdf.py --fetch  <board_id>    按清单重新下载缺失的原件
+# 详见 docs/SOURCE_HARVESTING.md §5。
+archive/
+
+# WiFi 凭据。每块板一份，模板 wifi_secret.h.example **是**被跟踪的。
+# 只排除实际文件，不排除模板 —— 否则下一个人不知道要建什么。
+boards/*/wifi_secret.h
+experiments/*/wifi_secret.h
+
+# 本地实机 flash 备份。可用于恢复出厂固件，但不属于源码交付物。
+backup_*.bin
+
+# 临时参考资料（如 GitHub 仓库克隆）
+temp/
+tmp/
+
