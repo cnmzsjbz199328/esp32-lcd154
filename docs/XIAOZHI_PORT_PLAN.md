@@ -107,6 +107,16 @@ Ready                ── WebSocket 已连，hello 握手完成，尚未开始
 Error                ── 任何一步失败落到这里，屏幕给出可读原因
 ```
 
+> 注：这里的 `Ready` 是本方案自定义的验证节点，**不是**照抄参考实现的语义。
+> `wickenzh` 的 `kXiaozhiAiReady` 实际上跟 WebSocket 无关——是本地 ESP-SR 唤醒词监听器
+> 启动成功后才置位（`xiaozhi_ai.cpp` 的 `ensure_wake_word_listening()`），此时 WebSocket
+> 根本还没打开；参考实现从不维持一条常驻的 WebSocket 会话，只在检测到唤醒词那一刻临时
+> 打开、对话结束就关掉。Phase 1 没有唤醒词，所以只能把 `Ready` 重新定义为"hello 握手完
+> 成后停留在原地"这个我们自己需要验证的状态。§4 第 3 条的查证结论已经指出：官方协议和
+> 两份参考实现都没有验证过这种"停留"用法（握手后立刻自动进入 Listening 并发音频），
+> 这条路径本身有没有被服务端容忍（会不会因收不到音频被断开）目前未知，需要在第一次实机
+> 联调时重点观察并记录到 CHANGELOG。
+
 对应 `dispatch_key()` 里新增 `Page::XiaozhiAi`，与现有 `GravityDemo`/
 `Dashboard` 同级挂在 Home 菜单第四项，`back` 回 Home 时调用
 `xiaozhi_ai_set_page_active(false)` 释放资源，与 Dashboard 页
@@ -120,7 +130,36 @@ Error                ── 任何一步失败落到这里，屏幕给出可读�
 |---|---|---|
 | 1 | 官方激活/WebSocket 服务端地址（官方公共端点，还是自建/中转服务器？） | 参考实现连的是官方小智云端；如果你打算连自己的服务器，激活请求的字段和证书都要另算 |
 | 2 | 是否已有一个小智账号/App 用来完成"绑定"这一步 | Binding 阶段需要人在官方 App/网页上输入 binding code，跟设备本身无关，但流程验证需要这个前提 |
-| 3 | 官方协议文档或抓包（如果手上有 `78/xiaozhi-esp32` 能跑的参考硬件） | 需要确认 hello 帧字段、心跳格式，以及**官方协议是否支持纯文本会话（不带 Opus 音频帧）**——这点我还没有把握确认,如果官方协议要求会话必须先有一帧音频才能进入 Ready 之后的状态，Phase 1 的"只到 Ready 就停"可能要往前再收窄到"只做到 hello 握手" |
+| 3 | ~~官方协议文档或抓包~~——已查证,结论见下方,不再阻塞开工 | 依据：官方 `78/xiaozhi-esp32` `docs/websocket.md` §4/§6.2/§6.3，`wickenzh/ESP32-S3-RLCD-4.2` 的 `xiaozhi_conversation_io.cpp`（`xiaozhi_start_voice_protocol_session`）与 `xiaozhi_ai.cpp`（`ensure_wake_word_listening`/`run_voice_conversation`） |
+
+**官方协议是否支持纯文本会话（不带 Opus 音频帧）的查证结论：**
+
+- **握手后没有"停在原地"的正式状态。** 官方文档 `docs/websocket.md` §6.2/§6.3 的状态图写死了
+  `kDeviceStateConnecting --> kDeviceStateListening: Connection succeeded`——hello 握手一完成，
+  设备端参考实现（`Connecting -> Listening` 转移里调用 `SendStartListening(...)`）会立刻发
+  `{"type":"listen","state":"start",...}` 并开始推流 Opus 帧，协议本身没有定义"hello 完成、
+  但既不 Listening 也不发音频"的中间态。`wickenzh` 的移植是同一套顺序：
+  `xiaozhi_start_voice_protocol_session()`（`xiaozhi_conversation_io.cpp`）收到服务端 hello、
+  解出 `session_id` 后，函数返回前**立即**调用 `websocket_send_listen_start(session)`，没有停顿。
+- **没有应用层心跳/keepalive 消息类型。** 通读 `docs/websocket.md` 全文（含 §7 错误处理、§8
+  其它说明），协议定义的 JSON 消息类型只有 `hello`/`listen`/`abort`/`mcp`/`stt`/`llm`/`tts`/
+  `system`/`alert` 等会话相关帧，没有任何 `ping`/`heartbeat`/`keepalive` 字段或消息类型；
+  `wickenzh` 的 35 个源文件里同样没有心跳发送逻辑。连接层面能不能"什么都不发就一直挂着"完全
+  取决于服务端实现（闭源），客户端开源代码给不出保证，也没有先例证明过这种用法。
+- **因此结论是：Phase 1 想要的"只做 hello 握手就停，不发音频"没有被任何一份参考实现验证过**——
+  两份参考实现（官方设备侧代码和 `wickenzh` 的移植）都是"hello 一结束就自动进入 Listening 并
+  开始发音频"，从未出现过长期停留在"已连接但不发音频"状态的用法。这不等于协议在语法上禁止纯
+  文本会话（`listen.start` 之后，只要不发 Opus 二进制帧，语法上仍是合法的空闲 WebSocket 连接），
+  但服务端会不会因为迟迟收不到音频而主动断开，是无法从开源客户端代码判断的未知数，需要实机连一
+  次官方服务端拿到真实行为才能确认。
+- **顺带记录（供 §3 状态机参考）：`wickenzh` 的 `Ready` 状态跟 WebSocket 完全无关。**
+  `xiaozhi_ai.cpp` 里 `kXiaozhiAiReady` 是在 `ensure_wake_word_listening()` 里、本地 ESP-SR
+  唤醒词监听器 `xiaozhi_voice_start()` 启动成功后才置位的，此时**根本还没打开 WebSocket**。
+  `wickenzh` 从不维持一条常驻打开的 WebSocket 会话：连接只在 `run_voice_conversation()`
+  里，检测到唤醒词那一刻才临时 `open_websocket()`，对话结束或超时后立刻
+  `session_owner.reset()` 关闭，回到"Ready = 本地唤醒词监听中，WebSocket 未连"这个状态。
+  Phase 1 没有唤醒词，因此不能照抄这个"Ready = 唤醒词监听中"的语义，§3 的 Ready 定义是本方案
+  自己另外定义的验证节点，不是参考实现的直接对应物。
 
 ---
 
@@ -128,7 +167,10 @@ Error                ── 任何一步失败落到这里，屏幕给出可读�
 
 1. `touch_lcd_154` 首次进入小智页面时能从 NVS 读到/生成稳定 client id。
 2. 未激活时能发起激活请求，屏幕展示 binding code，直到用户完成绑定或超时。
-3. 已激活设备重启后能跳过 Binding，直接建立 WebSocket 连接并完成 hello 握手。
+3. 已激活设备重启后能跳过 Binding，直接建立 WebSocket 连接并完成 hello 握手；握手后**不
+   发送 `listen.start`、不发任何音频帧**，持续挂起观察至少几分钟，记录服务端是否主动断开
+   连接（§4 第 3 条已查证：这条"只握手不发音频"的路径没有被官方协议文档或任何参考实现验
+   证过，是否被服务端容忍属于未知数，必须靠这次实机联调拿到真实结论，并写进 CHANGELOG）。
 4. 断网/断线能被状态机捕获并展示 `Error`，不会卡死或崩溃复位。
 5. 退出页面后 WiFi/网络资源按 `xiaozhi_power_session` 的简化版释放，
    不影响该板其余页面（Settings/Dashboard/GravityDemo）正常工作。
