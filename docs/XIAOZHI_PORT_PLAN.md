@@ -166,6 +166,43 @@ Error                ── 任何一步失败落到这里，屏幕给出可读�
   文本会话（`listen.start` 之后，只要不发 Opus 二进制帧，语法上仍是合法的空闲 WebSocket 连接），
   但服务端会不会因为迟迟收不到音频而主动断开，是无法从开源客户端代码判断的未知数，需要实机连一
   次官方服务端拿到真实行为才能确认。
+
+**2026-08-19 补充：已用 PC 探测脚本拿到第一手数据，结论是否定的。**
+
+`tools/xiaozhi_probe.py`（不依赖任何 ESP32 硬件，纯 Python，直接按官方
+`78/xiaozhi-esp32` 源码里的端点/头部/报文格式发真实 HTTP+WebSocket 请求）
+第一次实测：
+
+1. `POST https://api.tenclass.net/xiaozhi/ota/` 用一个全新生成的
+   `Device-Id`/`Client-Id` 探测，返回体里**同时**带着 `activation`
+   （未绑定，给出绑定码）和 `websocket`（`url=wss://api.tenclass.net/xiaozhi/v1/`，
+   `token="test-token"`）——后者字面就写着 "test"，判断是给未绑定设备的
+   匿名/测试通道，不是这台设备绑定后才有的专属会话。
+2. 连上这条测试通道、发 `hello`、**1078ms 收到服务端 hello**（`audio_params`
+   服务端给的是 `sample_rate:24000`，不是官方文档示例里的 16000——这一项
+   本方案原来没料到，如果真做音频要按服务端 hello 里的值来，不能硬编码）。
+3. 握手后**没有主动发** `listen.start` 或任何音频帧，纯挂起观察。
+   **`+0s` 收到一条服务端主动推来的消息**（`type:"mcp"`，`method:"initialize"`，
+   带一个 vision API 的 URL+token）——协议里确实存在服务端主动推送，不是
+   纯请求-响应。
+4. **服务端在闲置 60.7 秒后主动关闭了连接**（WebSocket close code
+   `1005`，无 reason）。
+
+**这直接推翻了"握手后停在原地"这条路径本身**——不是"未知数"，是实测
+"不到 61 秒就被踢"。§5 的验收标准已经不需要再写"需要实机测"，而是要把
+Phase 1 的目标往前挪：**要么在 60 秒窗口内定期发点什么维持连接（哪怕是
+静音 Opus 帧），要么干脆放弃"只握手不说话"这个设计，改成"进入小智页面
+就实际开始一小段最简音频会话"**。后一种选择会把"不做音频编解码"这条
+Phase 1 边界顶穿，需要重新评估范围，见 §6。
+
+⚠️ **这次探测走的是匿名测试通道，不是真正绑定到账号的设备会话**——响应
+里的绑定码（`activation.code`）没有被使用就被脚本忽略了（这是脚本第一版
+的一个逻辑 bug，已在 `xiaozhi_probe.py` 里改掉：现在看到 `activation` 字段
+会停下来打印绑定码等人工绑定，不会再误把测试通道当作"已激活"）。**不能
+排除真正绑定后的专属会话有不同的（更宽松的）超时策略**——所以第 60.7 秒
+这个数字目前只能当作"上限参考"，不能当作最终结论。真正的结论要等用户在
+`xiaozhi.me/console/agents` 完成一次真实绑定、脚本连到设备专属的
+`websocket.url`/`token` 后重新测一遍闲置断线时间。
 - **顺带记录（供 §3 状态机参考）：`wickenzh` 的 `Ready` 状态跟 WebSocket 完全无关。**
   `xiaozhi_ai.cpp` 里 `kXiaozhiAiReady` 是在 `ensure_wake_word_listening()` 里、本地 ESP-SR
   唤醒词监听器 `xiaozhi_voice_start()` 启动成功后才置位的，此时**根本还没打开 WebSocket**。

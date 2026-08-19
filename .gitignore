@@ -22,3 +22,7 @@ backup_*.bin
 temp/
 tmp/
 
+# XiaoZhi 探测脚本本地状态（测试用 client id / 已用完的绑定码）。
+# 不是源码交付物，换一台机器/换一次探测就该重新生成。
+tools/.xiaozhi_probe_state.json
+
