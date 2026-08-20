@@ -33,8 +33,17 @@
 #include "ecosystem_ble.h"
 #include "nvs_settings.h"
 #include "imu.h"
+#include "touch.h"
 #include "xiaozhi_activation.h"
 #include "xiaozhi_ws_session.h"
+#include <esp_system.h>
+
+// Optional local-only build defaults.  The file is ignored by git and is
+// intentionally absent from clean checkouts; saved Settings credentials take
+// precedence when it is present.
+#if __has_include("wifi_secret.h")
+#include "wifi_secret.h"
+#endif
 
 // boards/touch_lcd_154/demo_gravity.cpp -- no header, same forward-declare
 // style src/main.cpp already uses for it.
@@ -68,6 +77,35 @@ enum HomeItem {
 };
 
 constexpr uint32_t DASHBOARD_REFRESH_MS = 500;
+
+constexpr int HOME_FIRST_Y = 20;
+constexpr int HOME_ROW_H = 20;
+constexpr int SETTINGS_FIRST_Y = 18;
+constexpr int SETTINGS_ROW_H = 19;
+constexpr int WIFI_FIRST_Y = 18;
+constexpr int WIFI_ROW_H = 18;
+
+void start_saved_or_default_wifi()
+{
+    ecp::settings::WifiCredentials credentials{};
+    if (ecp::settings::get_wifi_credentials(credentials)) {
+        WiFi.mode(WIFI_STA);
+        WiFi.begin(credentials.ssid.c_str(), credentials.password.c_str());
+        Serial.printf("[wifi] using saved credentials, connecting to SSID: %s\n",
+                      credentials.ssid.c_str());
+        return;
+    }
+
+#if defined(BSP_WIFI_SSID) && defined(BSP_WIFI_PASS)
+    ecp::settings::set_wifi_credentials(BSP_WIFI_SSID, BSP_WIFI_PASS);
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(BSP_WIFI_SSID, BSP_WIFI_PASS);
+    Serial.printf("[wifi] default credentials configured, connecting to SSID: %s\n",
+                  BSP_WIFI_SSID);
+#else
+    Serial.println("[wifi] no saved or local default credentials");
+#endif
+}
 
 enum SettingsItem {
     SET_WIFI = 0,
@@ -161,6 +199,18 @@ void wifi_poll_scan() {
 
 // ---- rendering helpers -------------------------------------------------
 
+enum class ListIcon {
+    None,
+    Settings,
+    Gravity,
+    Dashboard,
+    Xiaozhi,
+    About,
+    Wifi,
+    Brightness,
+    Volume,
+};
+
 void draw_header(const char* title) {
     lcd.fillRect(0, 0, lcd.width(), 16, TFT_NAVY);
     lcd.setTextColor(TFT_WHITE, TFT_NAVY);
@@ -179,11 +229,61 @@ void draw_footer(const char* hint) {
     lcd.print(hint);
 }
 
-void draw_list_row(int y, const char* label, bool focused) {
+void draw_list_icon(int x, int y, ListIcon icon, uint16_t color) {
+    if (icon == ListIcon::None) return;
+
+    const int cy = y + 9;
+    switch (icon) {
+        case ListIcon::Settings:
+            lcd.drawCircle(x, cy, 6, color);
+            lcd.fillCircle(x, cy, 2, color);
+            break;
+        case ListIcon::Gravity:
+            lcd.fillCircle(x, cy, 5, color);
+            break;
+        case ListIcon::Dashboard:
+            lcd.fillRect(x - 6, cy - 2, 3, 7, color);
+            lcd.fillRect(x - 1, cy - 5, 3, 10, color);
+            lcd.fillRect(x + 4, cy - 8, 3, 13, color);
+            break;
+        case ListIcon::Xiaozhi:
+            lcd.drawRoundRect(x - 6, cy - 6, 12, 10, 3, color);
+            lcd.fillTriangle(x + 2, cy + 4, x + 6, cy + 1, x + 5, cy + 6, color);
+            break;
+        case ListIcon::About:
+            lcd.drawCircle(x, cy, 6, color);
+            lcd.drawFastVLine(x, cy - 2, 5, color);
+            lcd.fillCircle(x, cy - 4, 1, color);
+            break;
+        case ListIcon::Wifi:
+            lcd.drawFastHLine(x - 6, cy + 4, 12, color);
+            lcd.drawFastHLine(x - 4, cy, 8, color);
+            lcd.drawFastHLine(x - 2, cy - 4, 4, color);
+            break;
+        case ListIcon::Brightness:
+            lcd.drawCircle(x, cy, 3, color);
+            lcd.drawFastHLine(x - 6, cy, 3, color);
+            lcd.drawFastHLine(x + 4, cy, 3, color);
+            lcd.drawFastVLine(x, cy - 6, 3, color);
+            lcd.drawFastVLine(x, cy + 4, 3, color);
+            break;
+        case ListIcon::Volume:
+            lcd.fillTriangle(x - 6, cy - 2, x - 2, cy - 2, x + 2, cy - 6, color);
+            lcd.fillRect(x - 6, cy - 2, 4, 5, color);
+            lcd.drawFastVLine(x + 5, cy - 4, 9, color);
+            break;
+        case ListIcon::None:
+            break;
+    }
+}
+
+void draw_list_row(int y, const char* label, bool focused, ListIcon icon = ListIcon::None) {
     const int h = 18;
     lcd.fillRect(0, y, lcd.width(), h, focused ? TFT_DARKGREEN : TFT_BLACK);
-    lcd.setTextColor(focused ? TFT_WHITE : TFT_LIGHTGREY, focused ? TFT_DARKGREEN : TFT_BLACK);
-    lcd.setCursor(4, y + 4);
+    const uint16_t foreground = focused ? TFT_WHITE : TFT_LIGHTGREY;
+    lcd.setTextColor(foreground, focused ? TFT_DARKGREEN : TFT_BLACK);
+    draw_list_icon(22, y, icon, foreground);
+    lcd.setCursor(icon == ListIcon::None ? 4 : 36, y + 4);
     lcd.print(focused ? "> " : "  ");
     lcd.print(label);
 }
@@ -191,11 +291,11 @@ void draw_list_row(int y, const char* label, bool focused) {
 void render_home() {
     lcd.fillScreen(TFT_BLACK);
     draw_header("touch_lcd_154");
-    draw_list_row(20, "Settings", s_home_focus == HOME_SETTINGS);
-    draw_list_row(40, "Gravity Ball Demo", s_home_focus == HOME_GRAVITY);
-    draw_list_row(60, "Dashboard", s_home_focus == HOME_DASHBOARD);
-    draw_list_row(80, "XiaoZhi AI", s_home_focus == HOME_XIAOZHI);
-    draw_footer("KEY:open BOOT:move");
+    draw_list_row(HOME_FIRST_Y, "Settings", s_home_focus == HOME_SETTINGS, ListIcon::Settings);
+    draw_list_row(HOME_FIRST_Y + HOME_ROW_H, "Gravity Ball Demo", s_home_focus == HOME_GRAVITY, ListIcon::Gravity);
+    draw_list_row(HOME_FIRST_Y + HOME_ROW_H * 2, "Dashboard", s_home_focus == HOME_DASHBOARD, ListIcon::Dashboard);
+    draw_list_row(HOME_FIRST_Y + HOME_ROW_H * 3, "XiaoZhi AI", s_home_focus == HOME_XIAOZHI, ListIcon::Xiaozhi);
+    draw_footer("KEY:open BOOT:move tap:select");
 }
 
 void render_settings() {
@@ -205,17 +305,20 @@ void render_settings() {
     char line[32];
     snprintf(line, sizeof(line), "WiFi: %s",
              WiFi.status() == WL_CONNECTED ? "connected" : "not set");
-    draw_list_row(18, line, s_settings_focus == SET_WIFI);
+    draw_list_row(SETTINGS_FIRST_Y, line, s_settings_focus == SET_WIFI, ListIcon::Wifi);
 
     snprintf(line, sizeof(line), "Brightness: %u%%", s_brightness);
-    draw_list_row(37, line, s_settings_focus == SET_BRIGHTNESS);
+    draw_list_row(SETTINGS_FIRST_Y + SETTINGS_ROW_H, line,
+                  s_settings_focus == SET_BRIGHTNESS, ListIcon::Brightness);
 
     snprintf(line, sizeof(line), "Volume: %u%%", s_volume);
-    draw_list_row(56, line, s_settings_focus == SET_VOLUME);
+    draw_list_row(SETTINGS_FIRST_Y + SETTINGS_ROW_H * 2, line,
+                  s_settings_focus == SET_VOLUME, ListIcon::Volume);
 
-    draw_list_row(75, "About & HW Diag", s_settings_focus == SET_ABOUT);
+    draw_list_row(SETTINGS_FIRST_Y + SETTINGS_ROW_H * 3, "About & HW Diag",
+                  s_settings_focus == SET_ABOUT, ListIcon::About);
 
-    draw_footer("KEY:sel hold:back  L/R:adjust");
+    draw_footer("KEY:sel hold:back tap:select L/R:adjust");
 }
 
 void draw_wifi_connect_status() {
@@ -261,10 +364,10 @@ void render_wifi_modal() {
                 char line[32];
                 snprintf(line, sizeof(line), "%s%s", s_wifi_scan[i].ssid,
                          s_wifi_scan[i].secure ? " *" : "");
-                draw_list_row(18 + i * 18, line, i == s_wifi_scan_selected);
+                draw_list_row(WIFI_FIRST_Y + i * WIFI_ROW_H, line, i == s_wifi_scan_selected);
             }
         }
-        draw_footer(s_wifi_scan_count > 0 ? "KEY:sel hold:back" : "KEY:scan hold:back");
+        draw_footer(s_wifi_scan_count > 0 ? "KEY:sel hold:back tap:select" : "KEY:scan hold:back");
         return;
     }
 
@@ -631,6 +734,60 @@ void dispatch_key(const char* key, const char* char_val = "") {
     }
 }
 
+int hit_test_row(uint16_t touch_y, int first_y, int row_h, int count) {
+    if (touch_y < first_y) return -1;
+    const int index = (touch_y - first_y) / row_h;
+    return (index >= 0 && index < count) ? index : -1;
+}
+
+void poll_touch(void) {
+    bsp_touch_point_t p{};
+    static bool touch_down_prev = false;
+    const bool touch_down = bsp_touch_read(&p);
+
+    // A touch selects the row and then follows the same enter transition as
+    // local buttons and BLE input.  Hold/drag/release do not repeat it.
+    if (touch_down && !touch_down_prev) {
+        int row = -1;
+        switch (s_page) {
+            case Page::Home:
+                row = hit_test_row(p.y, HOME_FIRST_Y, HOME_ROW_H, HOME_ITEM_COUNT);
+                if (row >= 0) {
+                    s_home_focus = row;
+                    dispatch_key("enter");
+                }
+                break;
+
+            case Page::Settings:
+                row = hit_test_row(p.y, SETTINGS_FIRST_Y, SETTINGS_ROW_H, SET_ITEM_COUNT);
+                if (row >= 0) {
+                    s_settings_focus = row;
+                    dispatch_key("enter");
+                }
+                break;
+
+            case Page::WifiModal:
+                if (s_wifi_phase == WifiPhase::List && s_wifi_scan_count > 0) {
+                    row = hit_test_row(p.y, WIFI_FIRST_Y, WIFI_ROW_H, s_wifi_scan_count);
+                    if (row >= 0) {
+                        s_wifi_scan_selected = row;
+                        dispatch_key("enter");
+                    }
+                }
+                break;
+
+            case Page::AboutModal:
+            case Page::GravityDemo:
+            case Page::Dashboard:
+            case Page::XiaozhiAi:
+                break;
+        }
+
+        if (row >= 0) s_need_redraw = true;
+    }
+    touch_down_prev = touch_down;
+}
+
 // ---- local 2-button fallback -------------------------------------------
 // PWR is reserved repo-wide for long-press power-off (src/main.cpp).
 //   BOOT tap   -> "down" on Home/Settings/WiFi-list; on GravityDemo, BOOT
@@ -705,6 +862,36 @@ void xiaozhi_poll() {
     }
 }
 
+void show_startup_splash(void) {
+    if (esp_reset_reason() != ESP_RST_POWERON) return;
+
+    const int cx = lcd.width() / 2;
+    const int cy = lcd.height() / 2 - 8;
+    for (int frame = 0; frame < 5; frame++) {
+        lcd.fillScreen(TFT_BLACK);
+        lcd.drawCircle(cx, cy, 48, TFT_DARKCYAN);
+        lcd.drawCircle(cx, cy, 34 + frame * 2, TFT_CYAN);
+        lcd.fillCircle(cx, cy, 10 + frame * 2, TFT_DARKGREEN);
+
+        lcd.setTextColor(TFT_WHITE, TFT_BLACK);
+        lcd.setTextSize(1);
+        lcd.setCursor(4, lcd.height() - 48);
+        lcd.print(BSP_BOARD_ID);
+        lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+        lcd.setCursor(4, lcd.height() - 32);
+        lcd.print(bsp_version_string());
+        delay(100);
+    }
+
+#if BSP_HAS_AUDIO_OUT
+    if (bsp_audio_ready()) {
+        bsp_audio_tone(880, 80);
+        bsp_audio_tone(1318, 100);
+    }
+#endif
+    delay(250);
+}
+
 }  // namespace
 
 // ---- BLE remote hooks (extern "C", weak-symbol overrides) --------------
@@ -756,6 +943,7 @@ bool bsp_interactive_test_active(void) {
 
 void bsp_interactive_test_step(void) {
     poll_local_buttons();
+    poll_touch();
     if (s_page == Page::WifiModal && s_wifi_scanning) wifi_poll_scan();
 
     if (s_page == Page::WifiModal && s_wifi_phase == WifiPhase::Connecting) {
@@ -789,6 +977,8 @@ void bsp_interactive_test_step(void) {
 }
 
 void bsp_interactive_test_show_launcher(void) {
+    show_startup_splash();
+    start_saved_or_default_wifi();
     s_page = Page::Home;
     s_need_redraw = true;
     render();
