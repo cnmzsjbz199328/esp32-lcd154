@@ -85,6 +85,15 @@ void     bsp_led_clear(void);
 void     bsp_led_rainbow_step(void);
 void     bsp_led_selftest_sweep(void);
 
+/* Optional ECP remote-IMU surfaces. The BLE transport provides weak no-op
+ * defaults; a board app may override these without coupling the transport to
+ * board pin headers or game code. */
+void bsp_remote_imu_event(int16_t ax, int16_t ay, int16_t az);
+void bsp_remote_imu6_event(uint32_t seq,
+                           int16_t ax, int16_t ay, int16_t az,
+                           int16_t gx, int16_t gy, int16_t gz);
+void bsp_remote_imu_disconnected(void);
+
 #ifdef __cplusplus
 }
 #endif

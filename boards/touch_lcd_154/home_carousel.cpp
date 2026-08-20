@@ -35,6 +35,7 @@ const HomeCarouselItem s_items[HOME_CAROUSEL_ITEM_COUNT] = {
     {"Dashboard", HomeCarouselIcon::Dashboard},
     {"Companion", HomeCarouselIcon::Companion},
     {"XiaoZhi", HomeCarouselIcon::Xiaozhi},
+    {"Racer", HomeCarouselIcon::Racer},
 };
 
 LGFX_Sprite s_sprite_a(&lcd);
@@ -176,6 +177,25 @@ void draw_home_icon(Display& canvas, int cx, int cy, int size,
             canvas.fillTriangle(cx + w / 4, cy + h / 2,
                                 cx + w / 2, cy + h / 4,
                                 cx + w / 3, cy + h / 2 + max(2, size / 12), color);
+            break;
+        }
+
+        case HomeCarouselIcon::Racer: {
+            const int wheel = max(3, static_cast<int>(0.5f + 4.0f * scale));
+            const int body_w = static_cast<int>(0.5f + 38.0f * scale);
+            const int body_h = static_cast<int>(0.5f + 18.0f * scale);
+            canvas.fillRoundRect(cx - body_w / 2, cy - body_h / 3,
+                                 body_w, body_h, max(3, size / 10), color);
+            canvas.fillTriangle(cx - body_w / 4, cy - body_h / 3,
+                                cx - body_w / 8, cy - static_cast<int>(16.0f * scale),
+                                cx + body_w / 5, cy - body_h / 3, color);
+            canvas.fillCircle(cx - static_cast<int>(body_w * 0.28f),
+                              cy + body_h / 2, wheel, TFT_BLACK);
+            canvas.fillCircle(cx + static_cast<int>(body_w * 0.28f),
+                              cy + body_h / 2, wheel, TFT_BLACK);
+            canvas.drawFastHLine(cx - static_cast<int>(body_w * 0.32f),
+                                 cy - static_cast<int>(body_h * 0.05f),
+                                 static_cast<int>(body_w * 0.64f), TFT_CYAN);
             break;
         }
     }

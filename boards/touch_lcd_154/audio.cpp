@@ -228,6 +228,26 @@ size_t bsp_audio_write_mono(const int16_t* samples, size_t count)
     return done;
 }
 
+size_t bsp_audio_try_write_mono(const int16_t* samples, size_t count)
+{
+    if (!s_ready || !samples || count == 0) return 0;
+    if (count > 128) count = 128;
+
+    static int16_t stereo[128 * 2];
+    for (size_t i = 0; i < count; ++i) {
+        stereo[i * 2] = samples[i];
+        stereo[i * 2 + 1] = samples[i];
+    }
+
+    size_t written_bytes = 0;
+    const esp_err_t result = i2s_write(I2S_PORT, stereo, count * 2 * sizeof(int16_t),
+                                       &written_bytes, 0);
+    if (result != ESP_OK && written_bytes == 0) {
+        return 0;
+    }
+    return written_bytes / (2 * sizeof(int16_t));
+}
+
 void bsp_audio_tone(uint32_t freq_hz, uint32_t duration_ms, uint8_t amplitude_pct)
 {
     if (!s_ready) return;

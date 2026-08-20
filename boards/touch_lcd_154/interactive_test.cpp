@@ -38,6 +38,7 @@
 #include "xiaozhi_activation.h"
 #include "xiaozhi_ws_session.h"
 #include "companion_ui.h"
+#include "racer_app.h"
 #include <esp_system.h>
 
 // Optional local-only build defaults.  The file is ignored by git and is
@@ -69,6 +70,7 @@ enum class Page {
     Dashboard,
     CompanionApps,
     XiaozhiAi,
+    Racer,
 };
 
 enum HomeItem {
@@ -77,6 +79,7 @@ enum HomeItem {
     HOME_DASHBOARD,
     HOME_COMPANION,
     HOME_XIAOZHI,
+    HOME_RACER,
     HOME_ITEM_COUNT,
 };
 
@@ -572,6 +575,7 @@ void render(void) {
         case Page::Dashboard:  render_dashboard(); break;
         case Page::CompanionApps: companion_ui_render(); break;
         case Page::XiaozhiAi:  render_xiaozhi(); break;
+        case Page::Racer:      break;  // racer_app owns its frame timing and drawing
     }
     s_need_redraw = false;
 }
@@ -608,6 +612,9 @@ void dispatch_key(const char* key, const char* char_val = "") {
                     s_xz_ws_started = false;
                     s_xz_handshake_ok = false;
                     s_page = Page::XiaozhiAi;
+                } else if (s_home_focus == HOME_RACER) {
+                    s_page = Page::Racer;
+                    racer_app_begin(millis());
                 }
             }
             break;
@@ -723,6 +730,14 @@ void dispatch_key(const char* key, const char* char_val = "") {
             // path. The adapter converts them to core::Intent before handing
             // them to the hardware-neutral AppRouter.
             companion_ui_handle_key(key);
+            break;
+
+        case Page::Racer:
+            racer_app_handle_key(key, "press");
+            if (racer_app_exit_requested()) {
+                racer_app_end();
+                s_page = Page::Home;
+            }
             break;
 
         case Page::GravityDemo:
@@ -845,6 +860,10 @@ void poll_touch(void) {
             case Page::Dashboard:
             case Page::XiaozhiAi:
             case Page::Home:
+                break;
+
+            case Page::Racer:
+                racer_app_handle_touch(p.x, p.y, true);
                 break;
 
             case Page::CompanionApps: {
@@ -983,18 +1002,27 @@ void show_startup_splash(void) {
 }  // namespace
 
 // ---- BLE remote hooks (extern "C", weak-symbol overrides) --------------
-// bsp_remote_imu_event is intentionally NOT implemented here even though
-// BSP_CAP_INPUT_REMOTE_IMU=1 is declared: this board's gravity-ball demo
-// already reads its own physical IMU directly (bsp_imu_read(), the point of
-// the demo per its own file header is judging *this board's* onboard IMU
-// axis mapping) -- blending in BLE-forwarded tilt from a remote peer would
-// muddy exactly the thing the demo exists to test. The capability macro
-// predates this round's work (declared before amoled_206's pattern existed
-// here) and is left as-is; it just isn't consumed by this file.
+// Gravity Demo intentionally remains local-only. Racer is the only page that
+// consumes the optional six-axis hook, so remote posture cannot change the
+// diagnostic demo's axis judgement.
 
 extern "C" void bsp_remote_key_event(const char* key, const char* event, const char* char_val) {
+    if (s_page == Page::Racer) {
+        racer_app_handle_key(key, event);
+        return;
+    }
     if (strcmp(event, "press") != 0 && strcmp(event, "down") != 0) return;
     dispatch_key(key, char_val);
+}
+
+extern "C" void bsp_remote_imu6_event(uint32_t seq, int16_t ax, int16_t ay, int16_t az,
+                                       int16_t gx, int16_t gy, int16_t gz) {
+    if (s_page != Page::Racer) return;
+    racer_app_handle_remote_imu(seq, ax, ay, az, gx, gy, gz, millis());
+}
+
+extern "C" void bsp_remote_imu_disconnected(void) {
+    racer_app_handle_remote_disconnect();
 }
 
 extern "C" void bsp_remote_volume_event(uint8_t volume) {
@@ -1014,6 +1042,12 @@ extern "C" void bsp_app_state_json(JsonObject& app) {
         app["id"] = companion_ui_active_app_id();
         app["state"] = "active";
         app["focus"] = companion_ui_active_focus();
+        return;
+    }
+    if (s_page == Page::Racer) {
+        app.clear();
+        app["id"] = "racer";
+        app["state"] = racer_app_state_name();
         return;
     }
     app["page"] = (int)s_page;
@@ -1047,6 +1081,17 @@ void bsp_interactive_test_step(void) {
             s_need_redraw = true;
         } else {
             companion_ui_step();
+        }
+        return;
+    }
+
+    if (s_page == Page::Racer) {
+        racer_app_step(millis());
+        if (racer_app_exit_requested()) {
+            racer_app_end();
+            s_page = Page::Home;
+            home_carousel_set_focus(s_home_focus);
+            s_need_redraw = true;
         }
         return;
     }

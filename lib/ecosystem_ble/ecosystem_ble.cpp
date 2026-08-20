@@ -23,6 +23,10 @@ extern "C" {
 __attribute__((weak)) void bsp_remote_key_event(const char* key, const char* event, const char* char_val) {}
 __attribute__((weak)) void bsp_remote_text_event(const char* session, const char* text, bool final) {}
 __attribute__((weak)) void bsp_remote_imu_event(int16_t ax, int16_t ay, int16_t az) {}
+__attribute__((weak)) void bsp_remote_imu6_event(uint32_t seq,
+                                                 int16_t ax, int16_t ay, int16_t az,
+                                                 int16_t gx, int16_t gy, int16_t gz) {}
+__attribute__((weak)) void bsp_remote_imu_disconnected(void) {}
 __attribute__((weak)) void bsp_remote_volume_event(uint8_t volume) {}
 __attribute__((weak)) void bsp_app_state_json(JsonObject& app) {}
 __attribute__((weak)) void bsp_text_prompt_state(JsonObject& state) {}
@@ -629,10 +633,41 @@ void handle_input_imu(uint32_t rid, JsonDocument& request)
         return;
     }
 #if defined(BSP_CAP_INPUT_REMOTE_IMU) && BSP_CAP_INPUT_REMOTE_IMU
-    const int16_t ax = (int16_t)(int)request["ax"];
-    const int16_t ay = (int16_t)(int)request["ay"];
-    const int16_t az = (int16_t)(int)request["az"];
+    const JsonVariantConst gx_variant = request["gx"];
+    const JsonVariantConst gy_variant = request["gy"];
+    const JsonVariantConst gz_variant = request["gz"];
+    const bool has_gx = !gx_variant.isUnbound();
+    const bool has_gy = !gy_variant.isUnbound();
+    const bool has_gz = !gz_variant.isUnbound();
+    if ((has_gx && !gx_variant.is<int>()) ||
+        (has_gy && !gy_variant.is<int>()) ||
+        (has_gz && !gz_variant.is<int>())) {
+        notify_response(rid, false, ecp::CODE_BAD_REQUEST, "gyro axis must be int16");
+        return;
+    }
+    const int ax_value = request["ax"] | 0;
+    const int ay_value = request["ay"] | 0;
+    const int az_value = request["az"] | 0;
+    const int gx_value = request["gx"] | 0;
+    const int gy_value = request["gy"] | 0;
+    const int gz_value = request["gz"] | 0;
+    if (ax_value < -32768 || ax_value > 32767 ||
+        ay_value < -32768 || ay_value > 32767 ||
+        az_value < -32768 || az_value > 32767 ||
+        (has_gx && (gx_value < -32768 || gx_value > 32767)) ||
+        (has_gy && (gy_value < -32768 || gy_value > 32767)) ||
+        (has_gz && (gz_value < -32768 || gz_value > 32767))) {
+        notify_response(rid, false, ecp::CODE_BAD_REQUEST, "imu axis out of range");
+        return;
+    }
+    const int16_t ax = static_cast<int16_t>(ax_value);
+    const int16_t ay = static_cast<int16_t>(ay_value);
+    const int16_t az = static_cast<int16_t>(az_value);
+    const int16_t gx = static_cast<int16_t>(has_gx ? gx_value : 0);
+    const int16_t gy = static_cast<int16_t>(has_gy ? gy_value : 0);
+    const int16_t gz = static_cast<int16_t>(has_gz ? gz_value : 0);
     bsp_remote_imu_event(ax, ay, az);
+    bsp_remote_imu6_event(static_cast<uint32_t>(request["seq"]), ax, ay, az, gx, gy, gz);
     notify_empty_ok(rid);
 #else
     notify_response(rid, false, ecp::CODE_UNSUPPORTED, ecp::OP_INPUT_IMU);
@@ -822,6 +857,10 @@ class ServerCallbacks final : public NimBLEServerCallbacks {
         // does not resume advertising for us, so without this the node becomes
         // undiscoverable until the next reboot.
         NimBLEDevice::getAdvertising()->start();
+        // Held keys and remote IMU samples are application state. Clear them
+        // as soon as the link disappears; the app also has a 300 ms sample
+        // timeout for a silent peer.
+        bsp_remote_imu_disconnected();
         LOG_W("ECP", "disconnected reason=%d; advertising restarted", reason);
     }
 };

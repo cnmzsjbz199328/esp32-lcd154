@@ -15,6 +15,17 @@
 #include "render/gfx_canvas.h"
 #include "services/http_json.h"
 
+void test_track_is_fixed_and_wraps_distances();
+void test_game_counts_laps_and_freezes_after_finish();
+void test_game_offroad_penalty_and_collision_cooldown_are_bounded();
+void test_game_offroad_penalty_changes_speed_and_score();
+void test_game_collision_triggers_once_during_cooldown();
+void test_game_clean_overtake_rewards_once();
+void test_game_restart_resets_finish_state_for_second_run();
+void test_rankings_sort_evict_and_round_trip();
+void test_identical_ranking_does_not_change_table();
+void test_ranking_rejects_bad_header_version_and_order();
+
 namespace {
 
 class RecordingCanvas final : public render::GfxCanvas {
@@ -244,5 +255,15 @@ int main(int, char**) {
     RUN_TEST(test_network_rssi_drives_signal_bars);
     RUN_TEST(test_companion_ble_state_fixture_stays_within_256_bytes);
     RUN_TEST(test_unverified_diag_is_not_reported_as_pass);
+    RUN_TEST(test_track_is_fixed_and_wraps_distances);
+    RUN_TEST(test_game_counts_laps_and_freezes_after_finish);
+    RUN_TEST(test_game_offroad_penalty_and_collision_cooldown_are_bounded);
+    RUN_TEST(test_game_offroad_penalty_changes_speed_and_score);
+    RUN_TEST(test_game_collision_triggers_once_during_cooldown);
+    RUN_TEST(test_game_clean_overtake_rewards_once);
+    RUN_TEST(test_game_restart_resets_finish_state_for_second_run);
+    RUN_TEST(test_rankings_sort_evict_and_round_trip);
+    RUN_TEST(test_identical_ranking_does_not_change_table);
+    RUN_TEST(test_ranking_rejects_bad_header_version_and_order);
     return UNITY_END();
 }

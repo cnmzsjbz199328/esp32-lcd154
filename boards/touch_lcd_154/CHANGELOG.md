@@ -1,5 +1,46 @@
 # [Unreleased] - 2026-08-20
 
+## Racer port implementation
+
+Implemented the Racer application as a Home-level page with a fixed-size
+hardware-neutral core, local QMI8658 input, optional Cardputer ECP six-axis/key
+input, 240x240 renderer, and NVS-only Top 10 rankings. Racer does not access
+SD/TF storage or call the blocking audio path.
+
+### Software verification
+
+- `pio test -e native`: PASS, 21/21 tests, including Racer collision,
+  off-road, clean-overtake, second-run reset, and ranking-blob corruption cases.
+- `pio run -e touch_lcd_154 -t clean` followed by `pio run -e touch_lcd_154`:
+  PASS.
+- `git diff --check`: PASS.
+- Clean-build firmware upload to USB `COM10`: PASS; ESP32-S3 MAC
+  `28:84:85:56:EC:38`, image hash verified, automatic reset completed.
+- Post-upload serial smoke: boot self-test completed and the Home carousel
+  allocated its 240x240 RGB565 PSRAM buffer.
+- The smoke boot reported an inserted SDHC card (`29820MB rwOK`), so the
+  no-TF ranking scenario was not exercised. A PC BLE central verified Home
+  navigation into Racer, six-axis input at the int16 boundaries, the 300ms
+  remote-input timeout, disconnect/reconnect handling, and a full remote-IMU
+  run reaching `finished`. A Cardputer control session, visual frame-timing
+  inspection, and ranking persistence across reboot remain unverified.
+
+The post-review software changes also add the fixed-memory non-blocking Racer
+audio service, the single-page result/Top 10 layout, Cardputer-only remote IMU
+X inversion, remote key-only timeout tracking, and strict optional gyro-field
+validation. The Cardputer direction/audio/visual acceptance matrix remains
+unverified until a matching hardware session is recorded.
+
+### Post-review target flash
+
+- `pio run -e touch_lcd_154 -t upload --upload-port COM10`: PASS; USB
+  VID:PID `303A:1001`, MAC `28:84:85:56:EC:38`, esptool SHA verification PASS.
+- Firmware SHA-256: `841FF2B3AFCCEA8A7993231E2DE22185D8B806F54E7B91E2E8083DF3292B4164`.
+- Short raw serial capture after reset: audio initialized at 16000 Hz, launcher
+  active, and 240x240 PSRAM home buffers allocated. Racer interaction, sound
+  audibility, direction mapping, result screenshot, and persistence reboot
+  checks were not performed in this capture.
+
 小智 Phase 1 实机验证记录（COM10）。本条记录只反映已捕获证据；未确认的原因明确写为“原因未查”。
 
 ### Level decision
