@@ -132,11 +132,19 @@ void web_socket_event(WStype_t type, uint8_t* payload, size_t length)
                 s_result == XzWsResult::Error) {
                 return;
             }
+            if (payload && length > 0) {
+                Serial.printf("[xiaozhi/ws] disconnected before server hello: %.*s\n",
+                              static_cast<int>(length), reinterpret_cast<const char*>(payload));
+            } else {
+                Serial.println("[xiaozhi/ws] disconnected before server hello: no reason");
+            }
             set_error("connection closed before server hello");
             break;
 
         case WStype_ERROR:
             if (!s_aborted) {
+                Serial.printf("[xiaozhi/ws] transport event error (%u bytes)\n",
+                              static_cast<unsigned>(length));
                 set_error("WebSocket transport error");
                 s_client.disconnect();
             }
@@ -187,6 +195,10 @@ void xiaozhi_ws_begin(const xz::WebsocketConfig& config)
         s_client.begin(s_host.c_str(), port, s_path.c_str(), "");
     }
     s_client.setExtraHeaders(s_headers.c_str());
+    const String local_ip = WiFi.localIP().toString();
+    Serial.printf("[xiaozhi/ws] begin host=%s port=%u path=%s wifi_status=%d ip=%s\n",
+                  s_host.c_str(), static_cast<unsigned>(port), s_path.c_str(),
+                  static_cast<int>(WiFi.status()), local_ip.c_str());
     // Do not leave a background reconnect loop running after this one-shot
     // Phase 1 handshake attempt; xiaozhi_ws_step stops polling on failure.
     s_client.setReconnectInterval(60000);
@@ -211,6 +223,10 @@ XzWsResult xiaozhi_ws_step()
     if (s_result == XzWsResult::Connecting &&
         millis() - s_started_ms > HELLO_TIMEOUT_MS) {
         s_client.disconnect();
+        const String local_ip = WiFi.localIP().toString();
+        Serial.printf("[xiaozhi/ws] hello timeout after %lu ms wifi_status=%d ip=%s\n",
+                      static_cast<unsigned long>(millis() - s_started_ms),
+                      static_cast<int>(WiFi.status()), local_ip.c_str());
         set_error("server hello timeout");
         return s_result;
     }
