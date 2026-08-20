@@ -39,6 +39,7 @@
 #include "xiaozhi_ws_session.h"
 #include "companion_ui.h"
 #include "racer_app.h"
+#include "starship_app.h"
 #include <esp_system.h>
 
 // Optional local-only build defaults.  The file is ignored by git and is
@@ -71,6 +72,7 @@ enum class Page {
     CompanionApps,
     XiaozhiAi,
     Racer,
+    Starship,
 };
 
 enum HomeItem {
@@ -80,6 +82,7 @@ enum HomeItem {
     HOME_COMPANION,
     HOME_XIAOZHI,
     HOME_RACER,
+    HOME_STARSHIP,
     HOME_ITEM_COUNT,
 };
 
@@ -576,6 +579,7 @@ void render(void) {
         case Page::CompanionApps: companion_ui_render(); break;
         case Page::XiaozhiAi:  render_xiaozhi(); break;
         case Page::Racer:      break;  // racer_app owns its frame timing and drawing
+        case Page::Starship:   break;  // starship_app owns its frame timing and drawing
     }
     s_need_redraw = false;
 }
@@ -615,6 +619,9 @@ void dispatch_key(const char* key, const char* char_val = "") {
                 } else if (s_home_focus == HOME_RACER) {
                     s_page = Page::Racer;
                     racer_app_begin(millis());
+                } else if (s_home_focus == HOME_STARSHIP) {
+                    s_page = Page::Starship;
+                    starship_app_begin(millis());
                 }
             }
             break;
@@ -736,6 +743,14 @@ void dispatch_key(const char* key, const char* char_val = "") {
             racer_app_handle_key(key, "press");
             if (racer_app_exit_requested()) {
                 racer_app_end();
+                s_page = Page::Home;
+            }
+            break;
+
+        case Page::Starship:
+            starship_app_handle_key(key, "press");
+            if (starship_app_exit_requested()) {
+                starship_app_end();
                 s_page = Page::Home;
             }
             break;
@@ -864,6 +879,10 @@ void poll_touch(void) {
 
             case Page::Racer:
                 racer_app_handle_touch(p.x, p.y, true);
+                break;
+
+            case Page::Starship:
+                starship_app_handle_touch(p.x, p.y, true);
                 break;
 
             case Page::CompanionApps: {
@@ -1002,13 +1021,17 @@ void show_startup_splash(void) {
 }  // namespace
 
 // ---- BLE remote hooks (extern "C", weak-symbol overrides) --------------
-// Gravity Demo intentionally remains local-only. Racer is the only page that
-// consumes the optional six-axis hook, so remote posture cannot change the
-// diagnostic demo's axis judgement.
+// Gravity Demo intentionally remains local-only. Racer and Starship are the
+// only pages that consume the optional six-axis hook, so remote posture
+// cannot change the diagnostic demo's axis judgement.
 
 extern "C" void bsp_remote_key_event(const char* key, const char* event, const char* char_val) {
     if (s_page == Page::Racer) {
         racer_app_handle_key(key, event);
+        return;
+    }
+    if (s_page == Page::Starship) {
+        starship_app_handle_key(key, event);
         return;
     }
     if (strcmp(event, "press") != 0 && strcmp(event, "down") != 0) return;
@@ -1017,12 +1040,19 @@ extern "C" void bsp_remote_key_event(const char* key, const char* event, const c
 
 extern "C" void bsp_remote_imu6_event(uint32_t seq, int16_t ax, int16_t ay, int16_t az,
                                        int16_t gx, int16_t gy, int16_t gz) {
-    if (s_page != Page::Racer) return;
-    racer_app_handle_remote_imu(seq, ax, ay, az, gx, gy, gz, millis());
+    if (s_page == Page::Racer) {
+        racer_app_handle_remote_imu(seq, ax, ay, az, gx, gy, gz, millis());
+        return;
+    }
+    if (s_page == Page::Starship) {
+        starship_app_handle_remote_imu(seq, ax, ay, az, gx, gy, gz, millis());
+        return;
+    }
 }
 
 extern "C" void bsp_remote_imu_disconnected(void) {
     racer_app_handle_remote_disconnect();
+    starship_app_handle_remote_disconnect();
 }
 
 extern "C" void bsp_remote_volume_event(uint8_t volume) {
@@ -1048,6 +1078,12 @@ extern "C" void bsp_app_state_json(JsonObject& app) {
         app.clear();
         app["id"] = "racer";
         app["state"] = racer_app_state_name();
+        return;
+    }
+    if (s_page == Page::Starship) {
+        app.clear();
+        app["id"] = "starship";
+        app["state"] = starship_app_state_name();
         return;
     }
     app["page"] = (int)s_page;
@@ -1089,6 +1125,17 @@ void bsp_interactive_test_step(void) {
         racer_app_step(millis());
         if (racer_app_exit_requested()) {
             racer_app_end();
+            s_page = Page::Home;
+            home_carousel_set_focus(s_home_focus);
+            s_need_redraw = true;
+        }
+        return;
+    }
+
+    if (s_page == Page::Starship) {
+        starship_app_step(millis());
+        if (starship_app_exit_requested()) {
+            starship_app_end();
             s_page = Page::Home;
             home_carousel_set_focus(s_home_focus);
             s_need_redraw = true;

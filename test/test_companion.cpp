@@ -26,6 +26,38 @@ void test_rankings_sort_evict_and_round_trip();
 void test_identical_ranking_does_not_change_table();
 void test_ranking_rejects_bad_header_version_and_order();
 
+// lib/starship_core (test/test_starship.cpp) -- 28 native behavior tests
+// covering plan section 8 (voyage/determinism, combat/death, XP+skills,
+// pools/encounters, rankings/persistence).
+void test_starship_countdown_then_flying_then_results_with_no_input();
+void test_starship_speed_bounds_never_stop_or_reverse();
+void test_starship_accel_finishes_faster_than_cruise_and_decel_slower_with_same_encounter_count();
+void test_starship_same_seed_and_inputs_reproduce_identical_outcome();
+void test_starship_autofire_kills_known_position_enemy_exactly_once();
+void test_starship_same_tick_multi_hit_causes_single_death();
+void test_starship_respawn_invuln_blocks_then_rearms_death();
+void test_starship_mass_deaths_still_reach_results_with_saturating_counter();
+void test_starship_death_does_not_clear_score_distance_sector_or_xp();
+void test_starship_xp_threshold_triggers_skill_exactly_at_third_pickup();
+void test_starship_rapid_increases_fire_rate_bounded_by_pool_cap();
+void test_starship_spiral_phase_varies_and_stays_bounded();
+void test_starship_spread_requests_five_and_partial_spawns_with_drop_recorded();
+void test_starship_laser_pierces_with_single_hit_per_target_per_tick();
+void test_starship_invincible_blocks_death_and_restores_after();
+void test_starship_skill_refresh_replace_and_death_cleanup();
+void test_starship_restart_leaves_no_leftover_state();
+void test_starship_enemy_pool_full_spawn_fails_without_corrupting_active_entities();
+void test_starship_offscreen_recycle_allows_slot_reuse();
+void test_starship_each_encounter_event_fires_exactly_once_across_sector_boundaries();
+void test_starship_formation_clear_bonus_awarded_once_only();
+void test_starship_rankings_fewer_deaths_ranks_above_higher_score();
+void test_starship_rankings_same_deaths_higher_score_ranks_above();
+void test_starship_rankings_elapsed_never_tiebreaks_and_no_duplicate_insert();
+void test_starship_rankings_evict_past_ten_and_round_trip();
+void test_starship_rankings_round_trip_empty_table();
+void test_starship_rankings_reject_corrupted_magic_version_count_reserved_crc_and_length();
+void test_starship_encounter_table_is_fixed_and_within_capacity();
+
 namespace {
 
 class RecordingCanvas final : public render::GfxCanvas {
@@ -265,5 +297,33 @@ int main(int, char**) {
     RUN_TEST(test_rankings_sort_evict_and_round_trip);
     RUN_TEST(test_identical_ranking_does_not_change_table);
     RUN_TEST(test_ranking_rejects_bad_header_version_and_order);
+    RUN_TEST(test_starship_countdown_then_flying_then_results_with_no_input);
+    RUN_TEST(test_starship_speed_bounds_never_stop_or_reverse);
+    RUN_TEST(test_starship_accel_finishes_faster_than_cruise_and_decel_slower_with_same_encounter_count);
+    RUN_TEST(test_starship_same_seed_and_inputs_reproduce_identical_outcome);
+    RUN_TEST(test_starship_autofire_kills_known_position_enemy_exactly_once);
+    RUN_TEST(test_starship_same_tick_multi_hit_causes_single_death);
+    RUN_TEST(test_starship_respawn_invuln_blocks_then_rearms_death);
+    RUN_TEST(test_starship_mass_deaths_still_reach_results_with_saturating_counter);
+    RUN_TEST(test_starship_death_does_not_clear_score_distance_sector_or_xp);
+    RUN_TEST(test_starship_xp_threshold_triggers_skill_exactly_at_third_pickup);
+    RUN_TEST(test_starship_rapid_increases_fire_rate_bounded_by_pool_cap);
+    RUN_TEST(test_starship_spiral_phase_varies_and_stays_bounded);
+    RUN_TEST(test_starship_spread_requests_five_and_partial_spawns_with_drop_recorded);
+    RUN_TEST(test_starship_laser_pierces_with_single_hit_per_target_per_tick);
+    RUN_TEST(test_starship_invincible_blocks_death_and_restores_after);
+    RUN_TEST(test_starship_skill_refresh_replace_and_death_cleanup);
+    RUN_TEST(test_starship_restart_leaves_no_leftover_state);
+    RUN_TEST(test_starship_enemy_pool_full_spawn_fails_without_corrupting_active_entities);
+    RUN_TEST(test_starship_offscreen_recycle_allows_slot_reuse);
+    RUN_TEST(test_starship_each_encounter_event_fires_exactly_once_across_sector_boundaries);
+    RUN_TEST(test_starship_formation_clear_bonus_awarded_once_only);
+    RUN_TEST(test_starship_rankings_fewer_deaths_ranks_above_higher_score);
+    RUN_TEST(test_starship_rankings_same_deaths_higher_score_ranks_above);
+    RUN_TEST(test_starship_rankings_elapsed_never_tiebreaks_and_no_duplicate_insert);
+    RUN_TEST(test_starship_rankings_evict_past_ten_and_round_trip);
+    RUN_TEST(test_starship_rankings_round_trip_empty_table);
+    RUN_TEST(test_starship_rankings_reject_corrupted_magic_version_count_reserved_crc_and_length);
+    RUN_TEST(test_starship_encounter_table_is_fixed_and_within_capacity);
     return UNITY_END();
 }

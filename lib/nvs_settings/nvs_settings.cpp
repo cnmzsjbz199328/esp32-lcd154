@@ -9,19 +9,23 @@ namespace {
 constexpr const char* NVS_NAMESPACE = "ecp_cfg";
 constexpr const char* REMINDER_NAMESPACE = "ecp_rem";
 constexpr const char* RACER_NAMESPACE = "ecp_racer";
+constexpr const char* STARSHIP_NAMESPACE = "ecp_starship";
 constexpr const char* KEY_WIFI_SSID = "wifi_ssid";
 constexpr const char* KEY_WIFI_PASS = "wifi_pass";
 constexpr const char* KEY_REMINDERS = "rem_v1";
 constexpr const char* KEY_RACER_RANKING = "racer_rank_v1";
+constexpr const char* KEY_STARSHIP_RANKING = "star_rank_v1";
 constexpr const char* KEY_VOLUME    = "vol";
 constexpr const char* KEY_BRIGHTNESS = "bright";
 
 Preferences s_prefs;
 Preferences s_reminder_prefs;
 Preferences s_racer_prefs;
+Preferences s_starship_prefs;
 bool s_inited = false;
 bool s_reminder_inited = false;
 bool s_racer_inited = false;
+bool s_starship_inited = false;
 
 void init_reminders()
 {
@@ -35,6 +39,13 @@ void init_racer()
     if (s_racer_inited) return;
     s_racer_prefs.begin(RACER_NAMESPACE, false);
     s_racer_inited = true;
+}
+
+void init_starship()
+{
+    if (s_starship_inited) return;
+    s_starship_prefs.begin(STARSHIP_NAMESPACE, false);
+    s_starship_inited = true;
 }
 }  // namespace
 
@@ -143,6 +154,35 @@ bool clear_racer_ranking_blob(void)
 {
     init_racer();
     return s_racer_prefs.remove(KEY_RACER_RANKING);
+}
+
+bool get_starship_ranking_blob(uint8_t* dst, size_t cap, size_t& length)
+{
+    init_starship();
+    length = s_starship_prefs.getBytesLength(KEY_STARSHIP_RANKING);
+    if (length == 0) return false;
+    if (length > STARSHIP_RANKING_BLOB_MAX_BYTES || !dst || cap < length) {
+        length = 0;
+        return false;
+    }
+    if (s_starship_prefs.getBytes(KEY_STARSHIP_RANKING, dst, length) != length) {
+        length = 0;
+        return false;
+    }
+    return true;
+}
+
+bool set_starship_ranking_blob(const uint8_t* data, size_t length)
+{
+    if (!data || length == 0 || length > STARSHIP_RANKING_BLOB_MAX_BYTES) return false;
+    init_starship();
+    return s_starship_prefs.putBytes(KEY_STARSHIP_RANKING, data, length) == length;
+}
+
+bool clear_starship_ranking_blob(void)
+{
+    init_starship();
+    return s_starship_prefs.remove(KEY_STARSHIP_RANKING);
 }
 
 uint8_t get_volume(uint8_t default_val)

@@ -9,6 +9,7 @@ enum class HomeCarouselIcon {
     Companion,
     Xiaozhi,
     Racer,
+    Starship,
 };
 
 struct HomeCarouselItem {
@@ -23,7 +24,7 @@ enum class HomeCarouselHit {
     Next,
 };
 
-constexpr int HOME_CAROUSEL_ITEM_COUNT = 6;
+constexpr int HOME_CAROUSEL_ITEM_COUNT = 7;
 
 const HomeCarouselItem* home_carousel_items();
 int home_carousel_next_index(int index);

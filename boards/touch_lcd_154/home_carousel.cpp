@@ -36,6 +36,7 @@ const HomeCarouselItem s_items[HOME_CAROUSEL_ITEM_COUNT] = {
     {"Companion", HomeCarouselIcon::Companion},
     {"XiaoZhi", HomeCarouselIcon::Xiaozhi},
     {"Racer", HomeCarouselIcon::Racer},
+    {"Starship", HomeCarouselIcon::Starship},
 };
 
 LGFX_Sprite s_sprite_a(&lcd);
@@ -196,6 +197,48 @@ void draw_home_icon(Display& canvas, int cx, int cy, int size,
             canvas.drawFastHLine(cx - static_cast<int>(body_w * 0.32f),
                                  cy - static_cast<int>(body_h * 0.05f),
                                  static_cast<int>(body_w * 0.64f), TFT_CYAN);
+            break;
+        }
+
+        case HomeCarouselIcon::Starship: {
+            // Original icon (plan section 6.2): triangular-nosed hull with
+            // two swept wings and an engine flare, plus two small four-point
+            // stars -- distinct silhouette from Racer's car so it reads at
+            // both the 80px center slot and the 48px side slot.
+            const int hull_h = static_cast<int>(0.5f + 34.0f * scale);
+            const int hull_w = static_cast<int>(0.5f + 16.0f * scale);
+            const int wing_w = static_cast<int>(0.5f + 30.0f * scale);
+            const int nose_y = cy - hull_h / 2;
+            const int tail_y = cy + hull_h / 2;
+
+            // Hull: nose triangle + tail rectangle.
+            canvas.fillTriangle(cx, nose_y, cx - hull_w / 2, cy, cx + hull_w / 2, cy, color);
+            canvas.fillRect(cx - hull_w / 2, cy, hull_w, hull_h / 2, color);
+
+            // Swept wings.
+            canvas.fillTriangle(cx - hull_w / 2, cy, cx - wing_w / 2, tail_y,
+                                cx - hull_w / 2, tail_y, color);
+            canvas.fillTriangle(cx + hull_w / 2, cy, cx + wing_w / 2, tail_y,
+                                cx + hull_w / 2, tail_y, color);
+
+            // Engine flare (warm accent, always present regardless of focus
+            // color so the silhouette keeps a third color at both scales).
+            canvas.fillTriangle(cx - static_cast<int>(3.0f * scale), tail_y,
+                                cx + static_cast<int>(3.0f * scale), tail_y,
+                                cx, tail_y + static_cast<int>(9.0f * scale), TFT_ORANGE);
+
+            // Two four-point stars, offset above/beside the hull.
+            const int star_r = max(2, static_cast<int>(0.5f + 4.0f * scale));
+            const int star1_x = cx - static_cast<int>(20.0f * scale);
+            const int star1_y = cy - static_cast<int>(16.0f * scale);
+            const int star2_x = cx + static_cast<int>(18.0f * scale);
+            const int star2_y = cy - static_cast<int>(6.0f * scale);
+            for (int s = 0; s < 2; s++) {
+                const int sx = s == 0 ? star1_x : star2_x;
+                const int sy = s == 0 ? star1_y : star2_y;
+                canvas.drawFastHLine(sx - star_r, sy, star_r * 2 + 1, TFT_YELLOW);
+                canvas.drawFastVLine(sx, sy - star_r, star_r * 2 + 1, TFT_YELLOW);
+            }
             break;
         }
     }

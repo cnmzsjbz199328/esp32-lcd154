@@ -35,6 +35,18 @@ bool get_racer_ranking_blob(uint8_t* dst, size_t cap, size_t& length);
 bool set_racer_ranking_blob(const uint8_t* data, size_t length);
 bool clear_racer_ranking_blob(void);
 
+// Starship owns its own SHP1 ranking wire format (lib/starship_core/
+// starship_rankings.h) and lives in an independent "ecp_starship" NVS
+// namespace/"star_rank_v1" key -- fully isolated from Racer's ecp_racer/
+// racer_rank_v1 blob (plan section 4.7/8.5). A corrupted Starship blob must
+// never touch or fail Racer's storage; this layer only provides bounded
+// NVS I/O for the fixed-length "SHP1" blob (172 bytes) and never touches
+// SD/TF APIs.
+constexpr size_t STARSHIP_RANKING_BLOB_MAX_BYTES = 192;
+bool get_starship_ranking_blob(uint8_t* dst, size_t cap, size_t& length);
+bool set_starship_ranking_blob(const uint8_t* data, size_t length);
+bool clear_starship_ranking_blob(void);
+
 // Volume setting (0..100)
 uint8_t get_volume(uint8_t default_val = 80);
 bool set_volume(uint8_t volume);
