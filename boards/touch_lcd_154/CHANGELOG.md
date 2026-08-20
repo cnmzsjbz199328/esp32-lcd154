@@ -1,3 +1,42 @@
+# [Unreleased] - 2026-08-20
+
+小智 Phase 1 实机验证记录（COM10）。本条记录只反映已捕获证据；未确认的原因明确写为“原因未查”。
+
+### Level decision
+
+VERIFY（烧录与联网通过；WebSocket 握手未通过，未宣称功能通过）
+
+### 新增
+
+- `docs/XIAOZHI_PHASE1_HARDWARE_VERIFICATION_REPORT.md`：记录本轮新固件烧录、用户屏幕反馈与串口证据。
+- 本轮烧录使用当前仓库固件，保留了 WebSocket 连接、客户端 hello、server hello、WiFi 状态/IP 和断开原因诊断输出。
+
+### 踩坑记录
+
+WebSocket 至少两次显示 `connected, sending hello` 后，在收到 server hello 前断开；另一次等待 `10001 ms` 后超时。无 Cardputer 的隔离轮中，库级日志进一步确认 TLS/WS Upgrade 返回 `HTTP 101`，hello 帧为 162 字节、发送成功，随后收到服务端 WebSocket close code `1000` 且无 reason。没有服务端 hello，因而没有 `session_id` 或 `sample_rate`。断开具体原因为未查，不编造认证、身份或协议结论。隔离轮没有出现 BLE notify 载荷超限日志，BLE 干扰暂不能作为首要解释。库级 DEBUG 固件随后恢复为普通日志版本，未保留 Authorization 值。
+
+清除本板 NVS 后，生成的新 `client_id` 重新走 OTA，先拿到新绑定码，后续 OTA 返回 `activated`，并且仍为 `token_kind=test-token`。这排除了“只复用旧缓存身份”这一解释，但不单凭此断言共享测试池是根因。最终 WebSocket 仍为模式 B，`10001 ms` 未触发 `connected`。清理后的 `NOT_FOUND` 日志是主动删除 NVS 键后的读取噪声，原因明确，未作为协议失败证据。
+
+### 验证快照
+
+| | |
+|---|---|
+| 日期 | 2026-08-20 |
+| 烧录 | `pio run -e touch_lcd_154 -t upload` → 成功，hash 校验通过 |
+| WiFi | `wifi_status=3`，IP `192.168.0.109` |
+| 用户反馈 | `WebSocket error: connection closed before server hello` |
+| 握手结果 | 未通过；未获得 `sample_rate` |
+| 隔离诊断 | Cardputer 未连接；仍收到服务端 close code `1000` |
+| 新身份诊断 | 清理 NVS 后生成新 `client_id`；最终 `token_kind=test-token`，WebSocket 仍 10 秒超时 |
+| 详细报告 | [`docs/XIAOZHI_PHASE1_HARDWARE_VERIFICATION_REPORT.md`](../../docs/XIAOZHI_PHASE1_HARDWARE_VERIFICATION_REPORT.md) |
+
+### 未验证 / 遗留
+
+- 绑定码画面与 Connecting 状态中按 Back 的安全退出。
+- 成功握手后的 `sample_rate`、主动断开后的页面行为及其他页面回归。
+- WiFi 未连接场景。
+- 本次烧录后的完整开机自检串口头未重新捕获；此前基线为 `10 PASS / 4 WARN / 0 FAIL`，不作为本次新证据。
+
 # [0.23.0] - 2026-08-16
 
 移植 `amoled_206`/`lcd_085`/`epaper_154` 的「静默自检 + Settings 启动器 +

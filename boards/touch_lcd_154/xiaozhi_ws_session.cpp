@@ -1,5 +1,6 @@
 #include "xiaozhi_ws_session.h"
 
+#include <Arduino.h>
 #include <ArduinoJson.h>
 #include <WebSocketsClient.h>
 #include <WiFi.h>
@@ -66,6 +67,7 @@ void set_error(const char* message)
 
 void send_client_hello()
 {
+    const uint32_t heap_before = ESP.getFreeHeap();
     JsonDocument hello;
     hello["type"] = "hello";
     hello["version"] = 1;
@@ -78,7 +80,12 @@ void send_client_hello()
     audio["frame_duration"] = 60;
 
     String payload;
-    serializeJson(hello, payload);
+    const size_t serialized_bytes = serializeJson(hello, payload);
+    Serial.printf("[xiaozhi/ws] hello payload bytes=%u serialized=%u free_heap_before=%u free_heap_after=%u\n",
+                  static_cast<unsigned>(payload.length()),
+                  static_cast<unsigned>(serialized_bytes),
+                  static_cast<unsigned>(heap_before),
+                  static_cast<unsigned>(ESP.getFreeHeap()));
     if (!s_client.sendTXT(payload)) {
         set_error("hello send failed");
         s_client.disconnect();
@@ -196,9 +203,10 @@ void xiaozhi_ws_begin(const xz::WebsocketConfig& config)
     }
     s_client.setExtraHeaders(s_headers.c_str());
     const String local_ip = WiFi.localIP().toString();
-    Serial.printf("[xiaozhi/ws] begin host=%s port=%u path=%s wifi_status=%d ip=%s\n",
+    Serial.printf("[xiaozhi/ws] begin host=%s port=%u path=%s wifi_status=%d ip=%s free_heap=%u\n",
                   s_host.c_str(), static_cast<unsigned>(port), s_path.c_str(),
-                  static_cast<int>(WiFi.status()), local_ip.c_str());
+                  static_cast<int>(WiFi.status()), local_ip.c_str(),
+                  static_cast<unsigned>(ESP.getFreeHeap()));
     // Do not leave a background reconnect loop running after this one-shot
     // Phase 1 handshake attempt; xiaozhi_ws_step stops polling on failure.
     s_client.setReconnectInterval(60000);

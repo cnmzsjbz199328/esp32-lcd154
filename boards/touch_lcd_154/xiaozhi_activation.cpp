@@ -5,6 +5,7 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <esp_system.h>
+#include <string.h>
 
 #include "bsp.h"
 #include "xiaozhi_storage.h"
@@ -47,6 +48,7 @@ bool post_ota()
 {
     const String client_id = xz::get_or_create_client_id();
     const String device_id = WiFi.macAddress();
+    Serial.println("[xiaozhi/activation] OTA identity ready");
 
     JsonDocument request;
     request["version"] = 2;
@@ -137,7 +139,10 @@ bool post_ota()
 
     s_result = XzActivationResult::Activated;
     s_error = "";
-    Serial.println("[xiaozhi/activation] activated");
+    const bool is_test_token = strcmp(ws_token, "test-token") == 0;
+    Serial.printf("[xiaozhi/activation] activated ws_url=%s token_len=%u token_kind=%s\n",
+                  ws_url, static_cast<unsigned>(strlen(ws_token)),
+                  is_test_token ? "test-token" : "other");
     return true;
 }
 
