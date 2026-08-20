@@ -34,9 +34,10 @@
 #include "nvs_settings.h"
 #include "imu.h"
 #include "touch.h"
-#include "companion_ui.h"
+#include "home_carousel.h"
 #include "xiaozhi_activation.h"
 #include "xiaozhi_ws_session.h"
+#include "companion_ui.h"
 #include <esp_system.h>
 
 // Optional local-only build defaults.  The file is ignored by git and is
@@ -79,10 +80,11 @@ enum HomeItem {
     HOME_ITEM_COUNT,
 };
 
+static_assert(HOME_ITEM_COUNT == HOME_CAROUSEL_ITEM_COUNT,
+              "Home business items and carousel items must stay aligned");
+
 constexpr uint32_t DASHBOARD_REFRESH_MS = 500;
 
-constexpr int HOME_FIRST_Y = 20;
-constexpr int HOME_ROW_H = 20;
 constexpr int SETTINGS_FIRST_Y = 18;
 constexpr int SETTINGS_ROW_H = 19;
 constexpr int WIFI_FIRST_Y = 18;
@@ -292,14 +294,7 @@ void draw_list_row(int y, const char* label, bool focused, ListIcon icon = ListI
 }
 
 void render_home() {
-    lcd.fillScreen(TFT_BLACK);
-    draw_header("touch_lcd_154");
-    draw_list_row(HOME_FIRST_Y, "Settings", s_home_focus == HOME_SETTINGS, ListIcon::Settings);
-    draw_list_row(HOME_FIRST_Y + HOME_ROW_H, "Gravity Ball Demo", s_home_focus == HOME_GRAVITY, ListIcon::Gravity);
-    draw_list_row(HOME_FIRST_Y + HOME_ROW_H * 2, "Dashboard", s_home_focus == HOME_DASHBOARD, ListIcon::Dashboard);
-    draw_list_row(HOME_FIRST_Y + HOME_ROW_H * 3, "Companion Apps", s_home_focus == HOME_COMPANION, ListIcon::Dashboard);
-    draw_list_row(HOME_FIRST_Y + HOME_ROW_H * 4, "XiaoZhi AI", s_home_focus == HOME_XIAOZHI, ListIcon::Xiaozhi);
-    draw_footer("KEY:open BOOT:move tap:select");
+    home_carousel_render(s_home_focus);
 }
 
 void render_settings() {
@@ -591,10 +586,10 @@ void dispatch_key(const char* key, const char* char_val = "") {
 
     switch (s_page) {
         case Page::Home:
-            if (strcmp(key, "down") == 0) {
-                s_home_focus = (s_home_focus + 1) % HOME_ITEM_COUNT;
-            } else if (strcmp(key, "up") == 0) {
-                s_home_focus = (s_home_focus + HOME_ITEM_COUNT - 1) % HOME_ITEM_COUNT;
+            if (strcmp(key, "down") == 0 || strcmp(key, "right") == 0) {
+                s_home_focus = home_carousel_navigate(s_home_focus, 1, millis());
+            } else if (strcmp(key, "up") == 0 || strcmp(key, "left") == 0) {
+                s_home_focus = home_carousel_navigate(s_home_focus, -1, millis());
             } else if (strcmp(key, "enter") == 0) {
                 if (s_home_focus == HOME_SETTINGS) {
                     s_page = Page::Settings;
@@ -724,8 +719,9 @@ void dispatch_key(const char* key, const char* char_val = "") {
             break;
 
         case Page::CompanionApps:
-            // Local buttons and BLE semantic keys share this dispatch path.
-            // The adapter converts both to core::Intent before AppRouter.
+            // Local buttons and BLE semantic keys share this exact dispatch
+            // path. The adapter converts them to core::Intent before handing
+            // them to the hardware-neutral AppRouter.
             companion_ui_handle_key(key);
             break;
 
@@ -739,6 +735,12 @@ void dispatch_key(const char* key, const char* char_val = "") {
                 s_page = Page::Home;
             }
             break;
+    }
+
+    if (old_page == Page::Home && s_page != Page::Home) {
+        home_carousel_stop(s_home_focus);
+    } else if (old_page != Page::Home && s_page == Page::Home) {
+        home_carousel_set_focus(s_home_focus);
     }
 
     if (s_page != old_page || s_settings_focus != old_focus ||
@@ -757,21 +759,69 @@ int hit_test_row(uint16_t touch_y, int first_y, int row_h, int count) {
 void poll_touch(void) {
     bsp_touch_point_t p{};
     static bool touch_down_prev = false;
+    static bool home_gesture_active = false;
+    static uint16_t home_start_x = 0;
+    static uint16_t home_start_y = 0;
+    static uint16_t home_last_x = 0;
+    static uint16_t home_last_y = 0;
+    static uint32_t home_started_ms = 0;
+
+    constexpr int HOME_SWIPE_MIN_DX = 28;
+    constexpr int HOME_TAP_MAX_MOVE = 12;
+    constexpr uint32_t HOME_TAP_MAX_MS = 600;
+
     const bool touch_down = bsp_touch_read(&p);
 
-    // A touch selects the row and then follows the same enter transition as
-    // local buttons and BLE input.  Hold/drag/release do not repeat it.
+    // Home classifies the complete press/release path so a horizontal swipe
+    // cannot accidentally open the item under the finger.  It emits only
+    // semantic keys; page transitions remain centralized in dispatch_key().
+    if (s_page == Page::Home) {
+        if (touch_down && !touch_down_prev) {
+            home_gesture_active = true;
+            home_start_x = home_last_x = p.x;
+            home_start_y = home_last_y = p.y;
+            home_started_ms = millis();
+        } else if (touch_down && home_gesture_active) {
+            home_last_x = p.x;
+            home_last_y = p.y;
+        } else if (!touch_down && touch_down_prev && home_gesture_active) {
+            const int dx = static_cast<int>(home_last_x) - static_cast<int>(home_start_x);
+            const int dy = static_cast<int>(home_last_y) - static_cast<int>(home_start_y);
+            const int abs_dx = abs(dx);
+            const int abs_dy = abs(dy);
+            const uint32_t duration = millis() - home_started_ms;
+            home_gesture_active = false;
+
+            if (abs_dx >= HOME_SWIPE_MIN_DX && abs_dx > abs_dy) {
+                dispatch_key(dx < 0 ? "right" : "left");
+            } else if (abs_dx <= HOME_TAP_MAX_MOVE &&
+                       abs_dy <= HOME_TAP_MAX_MOVE &&
+                       duration <= HOME_TAP_MAX_MS) {
+                switch (home_carousel_hit_test(home_last_x, home_last_y)) {
+                    case HomeCarouselHit::Previous:
+                        dispatch_key("left");
+                        break;
+                    case HomeCarouselHit::Current:
+                        dispatch_key("enter");
+                        break;
+                    case HomeCarouselHit::Next:
+                        dispatch_key("right");
+                        break;
+                    case HomeCarouselHit::None:
+                        break;
+                }
+            }
+        }
+        touch_down_prev = touch_down;
+        return;
+    }
+
+    // Settings and WiFi retain their existing row-tap behavior.  Hold/drag/
+    // release do not repeat it.
+    if (!touch_down) home_gesture_active = false;
     if (touch_down && !touch_down_prev) {
         int row = -1;
         switch (s_page) {
-            case Page::Home:
-                row = hit_test_row(p.y, HOME_FIRST_Y, HOME_ROW_H, HOME_ITEM_COUNT);
-                if (row >= 0) {
-                    s_home_focus = row;
-                    dispatch_key("enter");
-                }
-                break;
-
             case Page::Settings:
                 row = hit_test_row(p.y, SETTINGS_FIRST_Y, SETTINGS_ROW_H, SET_ITEM_COUNT);
                 if (row >= 0) {
@@ -790,6 +840,13 @@ void poll_touch(void) {
                 }
                 break;
 
+            case Page::AboutModal:
+            case Page::GravityDemo:
+            case Page::Dashboard:
+            case Page::XiaozhiAi:
+            case Page::Home:
+                break;
+
             case Page::CompanionApps: {
                 core::Intent intent{};
                 intent.x = static_cast<int16_t>(p.x);
@@ -798,6 +855,8 @@ void poll_touch(void) {
                 switch (p.gesture) {
                     case 0x01: intent.type = core::IntentType::SWIPE_UP; break;
                     case 0x02: intent.type = core::IntentType::SWIPE_DOWN; break;
+                    // Horizontal gestures are the global companion-app
+                    // carousel. Vertical gestures remain app-local cards.
                     case 0x03: intent.type = core::IntentType::APP_PREV; break;
                     case 0x04: intent.type = core::IntentType::APP_NEXT; break;
                     case 0x05: intent.type = core::IntentType::TAP; break;
@@ -810,12 +869,6 @@ void poll_touch(void) {
                 }
                 break;
             }
-
-            case Page::AboutModal:
-            case Page::GravityDemo:
-            case Page::Dashboard:
-            case Page::XiaozhiAi:
-                break;
         }
 
         if (row >= 0) s_need_redraw = true;
@@ -990,6 +1043,7 @@ void bsp_interactive_test_step(void) {
     if (s_page == Page::CompanionApps) {
         if (companion_ui_consume_exit()) {
             s_page = Page::Home;
+            home_carousel_set_focus(s_home_focus);
             s_need_redraw = true;
         } else {
             companion_ui_step();
@@ -1026,6 +1080,11 @@ void bsp_interactive_test_step(void) {
         }
     }
 
+    if (s_page == Page::Home && home_carousel_active() &&
+        home_carousel_tick(millis())) {
+        s_need_redraw = true;
+    }
+
     if (s_need_redraw) render();
 }
 
@@ -1033,6 +1092,7 @@ void bsp_interactive_test_show_launcher(void) {
     show_startup_splash();
     start_saved_or_default_wifi();
     s_page = Page::Home;
+    home_carousel_set_focus(s_home_focus);
     s_need_redraw = true;
     render();
 }
