@@ -7,13 +7,24 @@ namespace settings {
 
 namespace {
 constexpr const char* NVS_NAMESPACE = "ecp_cfg";
+constexpr const char* REMINDER_NAMESPACE = "ecp_rem";
 constexpr const char* KEY_WIFI_SSID = "wifi_ssid";
 constexpr const char* KEY_WIFI_PASS = "wifi_pass";
+constexpr const char* KEY_REMINDERS = "rem_v1";
 constexpr const char* KEY_VOLUME    = "vol";
 constexpr const char* KEY_BRIGHTNESS = "bright";
 
 Preferences s_prefs;
+Preferences s_reminder_prefs;
 bool s_inited = false;
+bool s_reminder_inited = false;
+
+void init_reminders()
+{
+    if (s_reminder_inited) return;
+    s_reminder_prefs.begin(REMINDER_NAMESPACE, false);
+    s_reminder_inited = true;
+}
 }  // namespace
 
 void init(void)
@@ -47,6 +58,51 @@ bool clear_wifi_credentials(void)
     s_prefs.remove(KEY_WIFI_SSID);
     s_prefs.remove(KEY_WIFI_PASS);
     return true;
+}
+
+bool get_reminder_blob(uint8_t* dst, size_t cap, size_t& length)
+{
+    init_reminders();
+    length = s_reminder_prefs.getBytesLength(KEY_REMINDERS);
+    if (length == 0) {
+        // One-time migration for the short-lived implementation that stored
+        // rem_v1 beside Wi-Fi and UI settings. New writes never use ecp_cfg.
+        init();
+        const size_t legacy_length = s_prefs.getBytesLength(KEY_REMINDERS);
+        if (legacy_length > 0) {
+            length = legacy_length;
+            if (!dst || cap < length) {
+                length = 0;
+                return false;
+            }
+            if (s_prefs.getBytes(KEY_REMINDERS, dst, length) != length) {
+                length = 0;
+                return false;
+            }
+            s_reminder_prefs.putBytes(KEY_REMINDERS, dst, length);
+            s_prefs.remove(KEY_REMINDERS);
+            return true;
+        }
+    }
+    if (length == 0) return false;
+    if (!dst || cap < length) {
+        length = 0;
+        return false;
+    }
+    return s_reminder_prefs.getBytes(KEY_REMINDERS, dst, length) == length;
+}
+
+bool set_reminder_blob(const uint8_t* data, size_t length)
+{
+    if (!data || length == 0 || length > 512) return false;
+    init_reminders();
+    return s_reminder_prefs.putBytes(KEY_REMINDERS, data, length) == length;
+}
+
+bool clear_reminder_blob(void)
+{
+    init_reminders();
+    return s_reminder_prefs.remove(KEY_REMINDERS);
 }
 
 uint8_t get_volume(uint8_t default_val)

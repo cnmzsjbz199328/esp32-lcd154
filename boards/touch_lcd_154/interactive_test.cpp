@@ -34,6 +34,7 @@
 #include "nvs_settings.h"
 #include "imu.h"
 #include "touch.h"
+#include "companion_ui.h"
 #include "xiaozhi_activation.h"
 #include "xiaozhi_ws_session.h"
 #include <esp_system.h>
@@ -65,6 +66,7 @@ enum class Page {
     AboutModal,
     GravityDemo,
     Dashboard,
+    CompanionApps,
     XiaozhiAi,
 };
 
@@ -72,6 +74,7 @@ enum HomeItem {
     HOME_SETTINGS = 0,
     HOME_GRAVITY,
     HOME_DASHBOARD,
+    HOME_COMPANION,
     HOME_XIAOZHI,
     HOME_ITEM_COUNT,
 };
@@ -294,7 +297,8 @@ void render_home() {
     draw_list_row(HOME_FIRST_Y, "Settings", s_home_focus == HOME_SETTINGS, ListIcon::Settings);
     draw_list_row(HOME_FIRST_Y + HOME_ROW_H, "Gravity Ball Demo", s_home_focus == HOME_GRAVITY, ListIcon::Gravity);
     draw_list_row(HOME_FIRST_Y + HOME_ROW_H * 2, "Dashboard", s_home_focus == HOME_DASHBOARD, ListIcon::Dashboard);
-    draw_list_row(HOME_FIRST_Y + HOME_ROW_H * 3, "XiaoZhi AI", s_home_focus == HOME_XIAOZHI, ListIcon::Xiaozhi);
+    draw_list_row(HOME_FIRST_Y + HOME_ROW_H * 3, "Companion Apps", s_home_focus == HOME_COMPANION, ListIcon::Dashboard);
+    draw_list_row(HOME_FIRST_Y + HOME_ROW_H * 4, "XiaoZhi AI", s_home_focus == HOME_XIAOZHI, ListIcon::Xiaozhi);
     draw_footer("KEY:open BOOT:move tap:select");
 }
 
@@ -571,6 +575,7 @@ void render(void) {
         case Page::AboutModal: render_about_modal(); break;
         case Page::GravityDemo: break;  // demo_gravity.cpp owns its own screen
         case Page::Dashboard:  render_dashboard(); break;
+        case Page::CompanionApps: companion_ui_render(); break;
         case Page::XiaozhiAi:  render_xiaozhi(); break;
     }
     s_need_redraw = false;
@@ -598,6 +603,9 @@ void dispatch_key(const char* key, const char* char_val = "") {
                     if (!bsp_demo_gravity_active()) bsp_demo_gravity_toggle();
                 } else if (s_home_focus == HOME_DASHBOARD) {
                     s_page = Page::Dashboard;
+                } else if (s_home_focus == HOME_COMPANION) {
+                    s_page = Page::CompanionApps;
+                    companion_ui_begin();
                 } else if (s_home_focus == HOME_XIAOZHI) {
                     xiaozhi_ws_abort();
                     s_xz_activation = XzActivationResult::Pending;
@@ -715,6 +723,12 @@ void dispatch_key(const char* key, const char* char_val = "") {
             }
             break;
 
+        case Page::CompanionApps:
+            // Local buttons and BLE semantic keys share this dispatch path.
+            // The adapter converts both to core::Intent before AppRouter.
+            companion_ui_handle_key(key);
+            break;
+
         case Page::GravityDemo:
             // KEY hold also exits (BOOT-toggle, the demo's own original
             // convention, is handled directly in poll_local_buttons()/
@@ -775,6 +789,27 @@ void poll_touch(void) {
                     }
                 }
                 break;
+
+            case Page::CompanionApps: {
+                core::Intent intent{};
+                intent.x = static_cast<int16_t>(p.x);
+                intent.y = static_cast<int16_t>(p.y);
+                intent.timestamp = millis();
+                switch (p.gesture) {
+                    case 0x01: intent.type = core::IntentType::SWIPE_UP; break;
+                    case 0x02: intent.type = core::IntentType::SWIPE_DOWN; break;
+                    case 0x03: intent.type = core::IntentType::APP_PREV; break;
+                    case 0x04: intent.type = core::IntentType::APP_NEXT; break;
+                    case 0x05: intent.type = core::IntentType::TAP; break;
+                    case 0x0B: intent.type = core::IntentType::DOUBLE_TAP; break;
+                    case 0x0C: intent.type = core::IntentType::LONG_PRESS; break;
+                    default: break;
+                }
+                if (intent.type != core::IntentType::NONE) {
+                    companion_ui_handle_intent(intent);
+                }
+                break;
+            }
 
             case Page::AboutModal:
             case Page::GravityDemo:
@@ -921,6 +956,13 @@ extern "C" void bsp_app_state_json(JsonObject& app) {
     // sits close to ecosystem_ble.cpp's 256-byte notify limit -- a 3rd field
     // here (home_focus) pushed a real run over it (268 B), truncating the
     // notify and hanging tools/ble_protocol_regression.py on state.get.
+    if (s_page == Page::CompanionApps && companion_ui_is_active()) {
+        app.clear();
+        app["id"] = companion_ui_active_app_id();
+        app["state"] = "active";
+        app["focus"] = companion_ui_active_focus();
+        return;
+    }
     app["page"] = (int)s_page;
     app["settings_focus"] = s_settings_focus;
 }
@@ -944,6 +986,17 @@ bool bsp_interactive_test_active(void) {
 void bsp_interactive_test_step(void) {
     poll_local_buttons();
     poll_touch();
+
+    if (s_page == Page::CompanionApps) {
+        if (companion_ui_consume_exit()) {
+            s_page = Page::Home;
+            s_need_redraw = true;
+        } else {
+            companion_ui_step();
+        }
+        return;
+    }
+
     if (s_page == Page::WifiModal && s_wifi_scanning) wifi_poll_scan();
 
     if (s_page == Page::WifiModal && s_wifi_phase == WifiPhase::Connecting) {

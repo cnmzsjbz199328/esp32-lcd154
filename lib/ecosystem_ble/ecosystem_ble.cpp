@@ -231,50 +231,129 @@ void fill_state(JsonObject state)
 }
 
 
-String state_payload()
+// State notifications must remain valid JSON even when the full snapshot
+// contains long SSIDs, IP addresses, or board-specific settings. The compact
+// form intentionally omits those optional fields but retains live UI state
+// and telemetry.
+void fill_compact_state(JsonObject state)
+{
+#if BSP_HAS_BATTERY
+    JsonObject battery = state["battery"].to<JsonObject>();
+    battery["mv"] = bsp_battery_mv();
+    battery["level"] = bsp_battery_level();
+    battery["charging"] = bsp_charge_raw();
+#endif
+    state["uptime_ms"] = millis();
+#if BSP_HAS_WIFI
+    JsonObject wifi_st = state["wifi"].to<JsonObject>();
+    const bool connected = WiFi.status() == WL_CONNECTED;
+    wifi_st["connected"] = connected;
+    if (connected) wifi_st["rssi"] = WiFi.RSSI();
+#endif
+#if defined(BSP_CAP_APP_DEMO) && BSP_CAP_APP_DEMO
+    JsonObject app = state["app"].to<JsonObject>();
+    bsp_app_state_json(app);
+#endif
+}
+
+String bounded_state_payload(bool envelope, uint32_t rid, const char* code)
 {
     JsonDocument doc;
-    fill_state(doc.to<JsonObject>());
     String payload;
+    if (envelope) {
+        doc["v"] = ecp::PROTOCOL_VERSION;
+        doc["rid"] = rid;
+        doc["ok"] = true;
+        doc["code"] = code;
+        fill_state(doc["body"].to<JsonObject>());
+    } else {
+        fill_state(doc.to<JsonObject>());
+    }
     serializeJson(doc, payload);
+    if (payload.length() <= ecp::MAX_MESSAGE_BYTES) return payload;
+
+    const size_t full_length = payload.length();
+    doc.clear();
+    if (envelope) {
+        doc["v"] = ecp::PROTOCOL_VERSION;
+        doc["rid"] = rid;
+        doc["ok"] = true;
+        doc["code"] = code;
+        fill_compact_state(doc["body"].to<JsonObject>());
+    } else {
+        fill_compact_state(doc.to<JsonObject>());
+    }
+    payload.clear();
+    serializeJson(doc, payload);
+    if (payload.length() <= ecp::MAX_MESSAGE_BYTES) {
+        LOG_W("ECP", "state compacted %u -> %u B", (unsigned)full_length,
+              (unsigned)payload.length());
+        return payload;
+    }
+
+    // A board-specific app hook must not turn the fallback into truncated
+    // JSON. This last form is deliberately minimal.
+    doc.clear();
+    if (envelope) {
+        doc["v"] = ecp::PROTOCOL_VERSION;
+        doc["rid"] = rid;
+        doc["ok"] = true;
+        doc["code"] = code;
+        doc["body"].to<JsonObject>()["uptime_ms"] = millis();
+    } else {
+        doc["uptime_ms"] = millis();
+    }
+    payload.clear();
+    serializeJson(doc, payload);
+    LOG_W("ECP", "state reduced to minimal form (%u B)", (unsigned)payload.length());
     return payload;
+}
+
+String state_payload()
+{
+    return bounded_state_payload(false, 0, nullptr);
 }
 
 String state_notify_payload()
 {
-    JsonDocument doc;
-    doc["v"] = ecp::PROTOCOL_VERSION;
-    doc["rid"] = 0;
-    doc["ok"] = true;
-    doc["code"] = "STATE";
-    fill_state(doc["body"].to<JsonObject>());
-    String payload;
-    serializeJson(doc, payload);
-    return payload;
+    return bounded_state_payload(true, 0, "STATE");
 }
 
 // A notification carries at most ATT_MTU-3 bytes and, unlike a GATT read, it
-// cannot be continued: the rest is dropped on the air with no error raised at
-// either end.  The characteristic value stays complete, so a client that reads
-// it back still gets everything, but a client that only listens sees a cut-off
-// payload.  Say so rather than truncating in silence.
-void warn_if_over_notification_limit(const String& payload)
+// cannot be continued. Keep the characteristic value complete, but never send
+// an over-limit value as a notification: a listener must receive no message or
+// a complete JSON document, never a truncated one.
+size_t notification_payload_limit()
 {
     NimBLEServer* server = NimBLEDevice::getServer();
-    if (!server || server->getConnectedCount() == 0) return;
+    if (!server || server->getConnectedCount() == 0) return ecp::MAX_MESSAGE_BYTES;
     const uint16_t mtu = server->getPeerMTU(server->getPeerInfo(0).getConnHandle());
-    if (mtu <= 3) return;
-    const size_t limit = static_cast<size_t>(mtu) - 3;
-    if (payload.length() > limit) {
-        LOG_W("ECP", "notify payload %u B over limit %u (mtu %u); listeners see truncated",
-                      (unsigned)payload.length(), (unsigned)limit, (unsigned)mtu);
-    }
+    if (mtu <= 3) return 0;
+    const size_t mtu_limit = static_cast<size_t>(mtu) - 3;
+    return mtu_limit < ecp::MAX_MESSAGE_BYTES ? mtu_limit : ecp::MAX_MESSAGE_BYTES;
+}
+
+bool payload_fits_notification_limit(const String& payload)
+{
+    return payload.length() <= notification_payload_limit();
+}
+
+void warn_if_over_notification_limit(const String& payload)
+{
+    if (payload_fits_notification_limit(payload)) return;
+    LOG_W("ECP", "notify payload %u B over negotiated limit %u; not notified",
+          (unsigned)payload.length(), (unsigned)notification_payload_limit());
 }
 
 void emit_response(const String& payload, uint32_t rid, const char* code)
 {
-    warn_if_over_notification_limit(payload);
     s_response->setValue(payload.c_str());
+    if (!payload_fits_notification_limit(payload)) {
+        warn_if_over_notification_limit(payload);
+        LOG_W("ECP", "response rid=%lu code=%s kept for read only",
+              (unsigned long)rid, code);
+        return;
+    }
     s_response->notify();
     LOG_D("ECP", "response rid=%lu code=%s len=%u", (unsigned long)rid, code,
                   (unsigned)payload.length());
@@ -284,8 +363,11 @@ bool publish_state()
 {
     if (!s_state) return false;
     const String payload = state_notify_payload();
-    warn_if_over_notification_limit(payload);
     s_state->setValue(payload.c_str());
+    if (!payload_fits_notification_limit(payload)) {
+        warn_if_over_notification_limit(payload);
+        return false;
+    }
     const bool sent = s_state->notify();
     LOG_D("ECP", "state notify sent=%d %s", sent ? 1 : 0, payload.c_str());
     return sent;
@@ -335,14 +417,7 @@ void notify_state_response(uint32_t rid)
     // makes the read/notify contract deterministic even while a board app is
     // busy in a long-running hardware test page.
     publish_state();
-    JsonDocument doc;
-    doc["v"] = ecp::PROTOCOL_VERSION;
-    doc["rid"] = rid;
-    doc["ok"] = true;
-    doc["code"] = ecp::CODE_OK;
-    fill_state(doc["body"].to<JsonObject>());
-    String payload;
-    serializeJson(doc, payload);
+    const String payload = bounded_state_payload(true, rid, ecp::CODE_OK);
     emit_response(payload, rid, ecp::CODE_OK);
 }
 

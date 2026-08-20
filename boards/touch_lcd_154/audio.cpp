@@ -167,6 +167,44 @@ bool bsp_audio_ready(void)
     return s_ready;
 }
 
+uint32_t bsp_audio_sample_rate(void)
+{
+    return s_rate;
+}
+
+bool bsp_audio_set_sample_rate(uint32_t sample_rate)
+{
+    if (!s_ready || !s_es || sample_rate == 0 || sample_rate > 96000) return false;
+    if (sample_rate == s_rate) return true;
+    const uint32_t old_rate = s_rate;
+    if (i2s_set_clk(I2S_PORT, sample_rate, I2S_BITS_PER_SAMPLE_16BIT,
+                    I2S_CHANNEL_STEREO) != ESP_OK) {
+        Serial.printf("[audio] i2s_set_clk failed for %lu Hz\n",
+                      static_cast<unsigned long>(sample_rate));
+        return false;
+    }
+    if (es8311_sample_frequency_config(s_es, sample_rate * MCLK_MULTIPLE,
+                                       sample_rate) != ESP_OK) {
+        Serial.printf("[audio] ES8311 sample-rate update failed for %lu Hz\n",
+                      static_cast<unsigned long>(sample_rate));
+        const bool codec_restored =
+            es8311_sample_frequency_config(s_es, old_rate * MCLK_MULTIPLE,
+                                           old_rate) == ESP_OK;
+        const bool i2s_restored =
+            i2s_set_clk(I2S_PORT, old_rate, I2S_BITS_PER_SAMPLE_16BIT,
+                        I2S_CHANNEL_STEREO) == ESP_OK;
+        if (!codec_restored || !i2s_restored) {
+            Serial.printf("[audio] sample-rate rollback failed (codec=%d i2s=%d)\n",
+                          codec_restored ? 1 : 0, i2s_restored ? 1 : 0);
+        }
+        return false;
+    }
+    s_rate = sample_rate;
+    Serial.printf("[audio] sample rate: %lu Hz\n",
+                  static_cast<unsigned long>(sample_rate));
+    return true;
+}
+
 size_t bsp_audio_write_mono(const int16_t* samples, size_t count)
 {
     if (!s_ready) return 0;

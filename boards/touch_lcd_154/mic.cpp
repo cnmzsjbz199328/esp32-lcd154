@@ -64,6 +64,14 @@ size_t bsp_mic_read(int16_t* out, size_t max_samples, uint32_t timeout_ms)
     return got;
 }
 
+bool bsp_mic_read_frame_20ms(int16_t* out, uint32_t timeout_ms)
+{
+    if (!out || !bsp_audio_ready() || bsp_audio_sample_rate() != 16000) return false;
+    // 16 kHz, mono, 16-bit, 20 ms. Refuse to read at another clock: 320
+    // samples would otherwise silently become a shorter or longer time slice.
+    return bsp_mic_read(out, 320, timeout_ms) == 320;
+}
+
 uint16_t bsp_mic_peak_level(void)
 {
     if (!s_ready) return 0;

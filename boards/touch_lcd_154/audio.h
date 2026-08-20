@@ -21,6 +21,9 @@ size_t bsp_audio_write_mono(const int16_t* samples, size_t count);
 void   bsp_audio_tone(uint32_t freq_hz, uint32_t duration_ms, uint8_t amplitude_pct = 40);
 void   bsp_audio_beep_startup(void);
 bool   bsp_audio_ready(void);
+uint32_t bsp_audio_sample_rate(void);
+/* Changes the I2S clock in place. Do not deinit/reinit while worker tasks run. */
+bool   bsp_audio_set_sample_rate(uint32_t sample_rate);
 
 /* ES8311 芯片 ID 寄存器 0xFD/0xFE 的**原始读数**，bsp_audio_init() 时抓一次。
  * 只读不判 —— 期望值在本仓库没有来源（无数据手册，见 docs/SOURCES.md §2），
