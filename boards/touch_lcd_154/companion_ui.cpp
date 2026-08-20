@@ -2,7 +2,6 @@
 
 #include <Arduino.h>
 #include <string.h>
-#include <time.h>
 #include <WiFi.h>
 
 #include "apps/app_router.h"
@@ -12,41 +11,28 @@
 #include "core/input_mapping.h"
 #include "display.h"
 #include "nvs_settings.h"
+#include "home_status.h"
 #include "services/diag_service.h"
-#include "services/weather_service.h"
-
-uint32_t bsp_battery_mv(void);
-int bsp_battery_level(void);
-bool bsp_charge_raw(void);
+#include "services/music_service.h"
 
 namespace {
-
-constexpr uint8_t kEnabledAppCount = 4;
-const apps::AppID kEnabledApps[kEnabledAppCount] = {
-    apps::AppID::DASHBOARD,
-    apps::AppID::SCIENCE_LAB,
-    apps::AppID::REMINDER,
-    apps::AppID::NET_DIAG,
-};
 
 class CompanionUi final {
 public:
     CompanionUi() : m_canvas(lcd) {}
 
-    void begin() {
+    void enter(apps::AppID app) {
         if (!m_started) {
             m_canvas.begin();
             load_reminders_once();
-            m_weather.begin();
             m_diag.begin();
+            m_music.begin();
             m_started = true;
         }
-        m_app_index = 0;
-        m_router.switchApp(kEnabledApps[m_app_index]);
+        m_router.switchApp(app);
         m_last_update_ms = millis();
         m_last_render_ms = 0;
         m_exit_requested = false;
-        m_network.beginConnect();
         m_dirty = true;
         render();
     }
@@ -60,8 +46,10 @@ public:
         if (delta < 0.0f) delta = 0.0f;
         if (delta > 0.25f) delta = 0.25f;
 
-        updateTelemetry(delta);
+        m_router.setLinkState(home_status_link_state(), home_status_signal_bars());
         m_router.onUpdate(delta);
+        reject_unsupported_music_playback();
+        update_music();
         update_diagnostics(WiFi.status() == WL_CONNECTED);
         check_reminders();
         flush_reminders_if_due(now);
@@ -86,92 +74,69 @@ public:
             m_exit_requested = true;
             return;
         }
-        if (intent.type == core::IntentType::APP_NEXT) {
-            m_app_index = static_cast<uint8_t>((m_app_index + 1) % kEnabledAppCount);
-            m_router.switchApp(kEnabledApps[m_app_index]);
-        } else if (intent.type == core::IntentType::APP_PREV) {
-            m_app_index = static_cast<uint8_t>(
-                (m_app_index == 0) ? (kEnabledAppCount - 1) : (m_app_index - 1));
-            m_router.switchApp(kEnabledApps[m_app_index]);
-        } else {
-            m_router.onIntent(intent);
+        m_router.onIntent(intent);
+        reject_unsupported_music_playback();
+        m_dirty = true;
+    }
+
+    bool exitRequested() const { return m_exit_requested; }
+
+    void end() {
+        m_exit_requested = false;
+        m_started = false;
+    }
+
+    const char* activeAppName() const {
+        switch (m_router.getActiveAppID()) {
+            case apps::AppID::SCIENCE_LAB: return "science";
+            case apps::AppID::REMINDER: return "reminder";
+            case apps::AppID::RADIO: return "radio";
+            case apps::AppID::MUSIC: return "music";
+            case apps::AppID::NET_DIAG: return "netdiag";
+            default: return "companion";
+        }
+    }
+
+    bool musicAwaitingQuery() const {
+        return m_router.getMusicApp().getState() == core::MusicState::IDLE_LISTENING;
+    }
+
+    void setMusicQueryDraft(const char* query) {
+        m_router.getMusicApp().setQueryDraft(query);
+        m_dirty = true;
+    }
+
+    void searchMusic(const char* query) {
+        if (!query || query[0] == '\0') return;
+        m_router.getMusicApp().beginSearch(query);
+        m_music.requestSearch(query);
+        if (!m_music.available()) {
+            m_router.getMusicApp().setSearchFailed(core::MusicError::SEARCH_FAILED);
         }
         m_dirty = true;
     }
 
-    bool consumeExit() {
-        const bool requested = m_exit_requested;
-        m_exit_requested = false;
-        if (requested) m_started = false;
-        return requested;
-    }
-
-    int activeAppId() const { return static_cast<int>(m_router.getActiveAppID()); }
-    int activeFocus() const { return m_app_index; }
-    bool isActive() const { return m_started; }
-
 private:
-    void updateTelemetry(float delta) {
-        const bool connected = WiFi.status() == WL_CONNECTED;
-        const int rssi = connected ? WiFi.RSSI() : 0;
-        m_network.update(delta);
-        if (connected) {
-            if (!m_network.isConnected()) m_network.onConnected();
-        } else if (m_network.isConnected()) {
-            m_network.onDisconnected();
+    void update_music() {
+        core::MusicTrackItem items[core::MUSIC_MAX_RESULTS]{};
+        size_t count = 0;
+        core::MusicError error = core::MusicError::NONE;
+        if (!m_music.consume(items, count, error)) return;
+        if (error == core::MusicError::NONE && count > 0) {
+            m_router.getMusicApp().setSearchResults(items, count);
+        } else {
+            m_router.getMusicApp().setSearchFailed(
+                error == core::MusicError::NONE ? core::MusicError::NO_RESULTS : error);
         }
-        if (m_network.shouldRetry()) {
-            ecp::settings::WifiCredentials credentials{};
-            if (ecp::settings::get_wifi_credentials(credentials)) {
-                WiFi.disconnect();
-                WiFi.begin(credentials.ssid.c_str(), credentials.password.c_str());
-                m_network.beginConnect();
-            }
-        }
-
-        const core::LinkState state = m_network.getState();
-        m_network.setRssi(static_cast<int8_t>(rssi));
-        const uint8_t bars = m_network.signalBars();
-        m_router.setLinkState(state, bars);
-        m_weather.update(connected);
-        core::WeatherData weather{};
-        if (m_weather.consume(weather)) {
-            m_router.getDashboardApp().setWeather(weather);
-        }
-
-        sync_clock_if_ready();
-        m_router.getDashboardApp().setWifiRssi(static_cast<int8_t>(rssi));
-        m_router.getDashboardApp().setTelemetry(
-            0,
-            ESP.getFreeHeap() / 1024U,
-            millis() / 1000U,
-            static_cast<float>(bsp_battery_mv()) / 1000.0f,
-            static_cast<uint8_t>(bsp_battery_level()),
-            bsp_charge_raw());
+        m_dirty = true;
     }
 
-    void sync_clock_if_ready() {
-        if (WiFi.status() != WL_CONNECTED) return;
-        if (!m_sntp_started) {
-            // Adelaide is the default product timezone. The interface remains
-            // local-time based, while the source epoch stays UTC underneath.
-            configTzTime("ACST-9:30ACDT,M10.1.0,M4.1.0/3", "pool.ntp.org", "time.nist.gov");
-            m_sntp_started = true;
-        }
-
-        time_t now = time(nullptr);
-        struct tm local{};
-        if (now < 1700000000 || localtime_r(&now, &local) == nullptr) return;
-        auto& clock = m_router.getDashboardApp().getTimeManagerMutable();
-        if (!clock.isSynced() || m_last_epoch == 0 ||
-            static_cast<uint32_t>(now) - m_last_epoch >= 1) {
-            clock.syncFrom(static_cast<uint16_t>(local.tm_year + 1900),
-                           static_cast<uint8_t>(local.tm_mon + 1),
-                           static_cast<uint8_t>(local.tm_mday),
-                           static_cast<uint8_t>(local.tm_hour),
-                           static_cast<uint8_t>(local.tm_min),
-                           static_cast<uint8_t>(local.tm_sec));
-            m_last_epoch = static_cast<uint32_t>(now);
+    void reject_unsupported_music_playback() {
+        auto& app = m_router.getMusicApp();
+        if (m_router.getActiveAppID() == apps::AppID::MUSIC &&
+            app.getState() == core::MusicState::PLAYING) {
+            app.onPlaybackError(core::MusicError::STREAM_FAILED);
+            m_dirty = true;
         }
     }
 
@@ -223,10 +188,11 @@ private:
     }
 
     void check_reminders() {
-        const auto& dt = m_router.getDashboardApp().getTimeManager().getDateTime();
+        const auto& clock = home_status_time();
+        const auto& dt = clock.getDateTime();
         auto& reminders = m_router.getReminderApp();
         reminders.setClock(dt.hours, dt.minutes, dt.seconds);
-        if (!m_clock_was_synced && !m_router.getDashboardApp().getTimeManager().isSynced()) return;
+        if (!m_clock_was_synced && !clock.isSynced()) return;
 
         const uint32_t minute_key = (static_cast<uint32_t>(dt.year) * 366U +
                                      static_cast<uint32_t>(dt.month) * 31U + dt.day) *
@@ -262,19 +228,15 @@ private:
 
     apps::AppRouter m_router;
     TouchLcdCompanionCanvas m_canvas;
-    companion::services::WeatherService m_weather;
     companion::services::DiagService m_diag;
-    core::NetworkManager m_network;
-    uint8_t m_app_index{0};
+    companion::services::MusicService m_music;
     uint32_t m_last_update_ms{0};
     uint32_t m_last_render_ms{0};
     bool m_started{false};
     bool m_dirty{false};
     bool m_exit_requested{false};
-    bool m_sntp_started{false};
     bool m_reminders_loaded{false};
     bool m_clock_was_synced{false};
-    uint32_t m_last_epoch{0};
     uint32_t m_last_reminder_minute{0xFFFFFFFFU};
     uint32_t m_reminder_save_due{0};
 };
@@ -290,14 +252,18 @@ core::Intent intent_for_key(const char* key) {
 
 } // namespace
 
-void companion_ui_begin() { s_companion_ui.begin(); }
+void companion_ui_enter(apps::AppID app) { s_companion_ui.enter(app); }
 void companion_ui_step() { s_companion_ui.step(); }
 void companion_ui_render() { s_companion_ui.render(); }
 void companion_ui_handle_intent(const core::Intent& intent) { s_companion_ui.handleIntent(intent); }
-bool companion_ui_consume_exit() { return s_companion_ui.consumeExit(); }
-bool companion_ui_is_active() { return s_companion_ui.isActive(); }
-int companion_ui_active_app_id() { return s_companion_ui.activeAppId(); }
-int companion_ui_active_focus() { return s_companion_ui.activeFocus(); }
+bool companion_ui_exit_requested() { return s_companion_ui.exitRequested(); }
+void companion_ui_end() { s_companion_ui.end(); }
+const char* companion_ui_active_app_name() { return s_companion_ui.activeAppName(); }
+bool companion_ui_music_awaiting_query() { return s_companion_ui.musicAwaitingQuery(); }
+void companion_ui_music_set_query_draft(const char* query) {
+    s_companion_ui.setMusicQueryDraft(query);
+}
+void companion_ui_music_search(const char* query) { s_companion_ui.searchMusic(query); }
 
 void companion_ui_handle_key(const char* key) {
     s_companion_ui.handleIntent(intent_for_key(key));

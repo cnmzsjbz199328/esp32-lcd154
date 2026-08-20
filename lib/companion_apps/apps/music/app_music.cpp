@@ -1,6 +1,7 @@
 #include "apps/music/app_music.h"
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace apps {
 
@@ -39,6 +40,10 @@ void MusicApp::beginSearch(const char* query) {
     m_error = MusicError::NONE;
     m_resultCount = 0;
     m_selectedIndex = 0;
+}
+
+void MusicApp::setQueryDraft(const char* query) {
+    core::copyFixed(m_query, sizeof(m_query), query);
 }
 
 void MusicApp::setSearchResults(const core::MusicTrackItem* items, size_t count,
@@ -232,9 +237,8 @@ void MusicApp::renderHeader(render::GfxCanvas& canvas) {
     char buf[16];
     switch (m_state) {
         case MusicState::IDLE_LISTENING:
-            std::snprintf(buf, sizeof(buf), "MIC: %.1fs", m_listeningTimer);
-            canvas.textRight(230.0f, 6.0f, buf, m_listeningTimer > 0.0f
-                             ? core::Color565::CYBER_ORANGE : core::Color565::TEXT_MUTED, 1);
+            canvas.textRight(230.0f, 6.0f, "TEXT SEARCH",
+                             core::Color565::CYBER_ORANGE, 1);
             break;
         case MusicState::SEARCHING:
             canvas.textRight(230.0f, 6.0f, "SEARCHING", core::Color565::CYBER_BLUE, 1);
@@ -254,39 +258,25 @@ void MusicApp::renderHeader(render::GfxCanvas& canvas) {
 
 void MusicApp::renderListeningState(render::GfxCanvas& canvas) {
     const auto& vp = canvas.vp();
-    const float centerX = 120.0f;
-    const float centerY = 104.0f;
+    canvas.text(16.0f, 58.0f, "Search title or artist",
+                core::Color565::TEXT_MUTED, 1);
 
-    const float pulse = std::sin(m_animTime * 6.0f) * 6.0f;
-    const float radius = 36.0f + pulse;
-
-    const int16_t cx = vp.x(centerX);
-    const int16_t cy = vp.y(centerY);
-
-    canvas.drawCircle(cx, cy, vp.px(radius + 8.0f), core::Color565::CYBER_PURPLE);
-    canvas.drawCircle(cx, cy, vp.px(radius), core::Color565::CYBER_BLUE);
-    canvas.fillCircle(cx, cy, vp.px(radius - 4.0f), core::Color565::CARD_BG);
-
-    canvas.textCentered(centerX, centerY - 6.0f, "VOICE",
-                        core::Color565::WHITE, 1);
-
-    if (m_listeningTimer > 0.0f) {
-        char countBuf[32];
-        std::snprintf(countBuf, sizeof(countBuf), "Listening... %d s",
-                      static_cast<int>(m_listeningTimer + 0.99f));
-        canvas.textCentered(centerX, centerY + 50.0f, countBuf,
-                            core::Color565::CYBER_ORANGE, 1);
-        canvas.textCentered(centerX, centerY + 64.0f, "Say title / artist",
-                        core::Color565::TEXT_MUTED, 1);
-    } else {
-        canvas.textCentered(centerX, centerY + 50.0f, "Tap [MIC] to retry",
-                        core::Color565::TEXT_MUTED, 1);
-    }
+    const int16_t box_x = vp.x(14.0f);
+    const int16_t box_y = vp.y(82.0f);
+    const int16_t box_w = vp.px(212.0f);
+    const int16_t box_h = vp.px(36.0f);
+    canvas.fillRect(box_x, box_y, box_w, box_h, core::Color565::CARD_BG);
+    canvas.drawRect(box_x, box_y, box_w, box_h, core::Color565::CARD_BORDER);
+    canvas.text(22.0f, 94.0f, m_query, core::Color565::WHITE, 1);
+    const float cursor_x = 22.0f + vp.textWidthDesign(std::strlen(m_query), 1);
+    canvas.text(cursor_x, 94.0f, "_", core::Color565::CYBER_GREEN, 1);
+    canvas.textCentered(120.0f, 136.0f, "Type remotely, then Enter",
+                        core::Color565::CYBER_ORANGE, 1);
 
     // Why the last attempt produced nothing, rather than a silent return to an
     // idle screen that looks identical to a fresh start.
     if (m_error != MusicError::NONE) {
-        canvas.textCentered(centerX, centerY + 78.0f, core::musicErrorText(m_error),
+        canvas.textCentered(120.0f, 164.0f, core::musicErrorText(m_error),
                         core::Color565::CYBER_RED, 1);
     }
 }
@@ -308,7 +298,7 @@ void MusicApp::renderTrackSelectionState(render::GfxCanvas& canvas) {
     const auto& vp = canvas.vp();
 
     float y = core::MUSIC_HEADER_H + 8.0f;
-    canvas.text(12.0f, y, "SAY A NUMBER:", core::Color565::CYBER_ORANGE, 1);
+    canvas.text(12.0f, y, "SELECT A TRACK:", core::Color565::CYBER_ORANGE, 1);
     y += vp.charH(1) + 6.0f;
 
     // Row geometry from the glyph height, not from MUSIC_ROW_H. A two-line row
@@ -429,7 +419,7 @@ void MusicApp::renderKeyHint(render::GfxCanvas& canvas) {
     const auto& vp = canvas.vp();
     const float y = 240.0f - 8.0f - vp.charH(1);
 
-    const char* hint = "PWR:TALK  KEY:PICK";
+    const char* hint = "TYPE + ENTER  KEY:PICK";
     if (m_state == MusicState::PLAYING || m_state == MusicState::PAUSED) {
         hint = "PWR:TALK  BOOT:EXIT";
     }

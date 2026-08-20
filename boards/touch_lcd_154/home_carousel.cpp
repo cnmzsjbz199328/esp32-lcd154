@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "display.h"
+#include "home_status.h"
 
 namespace {
 
@@ -32,8 +33,10 @@ constexpr uint16_t ICON_SIDE = TFT_LIGHTGREY;
 const HomeCarouselItem s_items[HOME_CAROUSEL_ITEM_COUNT] = {
     {"Settings", HomeCarouselIcon::Settings},
     {"Gravity", HomeCarouselIcon::Gravity},
-    {"Dashboard", HomeCarouselIcon::Dashboard},
-    {"Companion", HomeCarouselIcon::Companion},
+    {"Science Lab", HomeCarouselIcon::Science},
+    {"Reminder", HomeCarouselIcon::Reminder},
+    {"Radio", HomeCarouselIcon::Radio},
+    {"Music", HomeCarouselIcon::Music},
     {"XiaoZhi", HomeCarouselIcon::Xiaozhi},
     {"Racer", HomeCarouselIcon::Racer},
     {"Starship", HomeCarouselIcon::Starship},
@@ -138,21 +141,7 @@ void draw_home_icon(Display& canvas, int cx, int cy, int size,
             canvas.fillCircle(cx, cy, r, color);
             break;
 
-        case HomeCarouselIcon::Dashboard: {
-            const int bar_w = max(3, static_cast<int>(0.5f + 7.0f * scale));
-            const int gap = max(2, static_cast<int>(0.5f + 4.0f * scale));
-            const int x0 = cx - (3 * bar_w + 2 * gap) / 2;
-            const int bottom = cy + static_cast<int>(0.5f + 18.0f * scale);
-            const int h0 = static_cast<int>(0.5f + 11.0f * scale);
-            const int h1 = static_cast<int>(0.5f + 20.0f * scale);
-            const int h2 = static_cast<int>(0.5f + 29.0f * scale);
-            canvas.fillRect(x0, bottom - h0, bar_w, h0, color);
-            canvas.fillRect(x0 + bar_w + gap, bottom - h1, bar_w, h1, color);
-            canvas.fillRect(x0 + 2 * (bar_w + gap), bottom - h2, bar_w, h2, color);
-            break;
-        }
-
-        case HomeCarouselIcon::Companion: {
+        case HomeCarouselIcon::Science: {
             const int w = static_cast<int>(0.5f + 42.0f * scale);
             const int h = static_cast<int>(0.5f + 30.0f * scale);
             canvas.drawRoundRect(cx - w / 2, cy - h / 2, w, h,
@@ -163,6 +152,50 @@ void draw_home_icon(Display& canvas, int cx, int cy, int size,
                               max(2, size / 14), color);
             canvas.fillCircle(cx + w / 5, cy + h / 5,
                               max(2, size / 14), color);
+            break;
+        }
+
+        case HomeCarouselIcon::Reminder: {
+            canvas.drawRoundRect(cx - static_cast<int>(18 * scale), cy - static_cast<int>(20 * scale),
+                                 static_cast<int>(36 * scale), static_cast<int>(40 * scale),
+                                 max(3, size / 10), color);
+            canvas.drawFastHLine(cx - static_cast<int>(10 * scale), cy - static_cast<int>(6 * scale),
+                                 static_cast<int>(20 * scale), color);
+            canvas.drawFastHLine(cx - static_cast<int>(10 * scale), cy + static_cast<int>(5 * scale),
+                                 static_cast<int>(20 * scale), color);
+            break;
+        }
+
+        case HomeCarouselIcon::Radio: {
+            const int body_w = static_cast<int>(40 * scale);
+            const int body_h = static_cast<int>(28 * scale);
+            canvas.drawRoundRect(cx - body_w / 2, cy - body_h / 2,
+                                 body_w, body_h, max(3, size / 12), color);
+            canvas.drawLine(cx - body_w / 3, cy - body_h / 2,
+                            cx + body_w / 4, cy - body_h / 2 - static_cast<int>(13 * scale), color);
+            canvas.fillCircle(cx + static_cast<int>(10 * scale), cy,
+                              max(3, static_cast<int>(5 * scale)), color);
+            canvas.drawFastHLine(cx - static_cast<int>(14 * scale), cy - static_cast<int>(4 * scale),
+                                 static_cast<int>(13 * scale), color);
+            canvas.drawFastHLine(cx - static_cast<int>(14 * scale), cy + static_cast<int>(4 * scale),
+                                 static_cast<int>(13 * scale), color);
+            break;
+        }
+
+        case HomeCarouselIcon::Music: {
+            const int stem_h = static_cast<int>(31 * scale);
+            const int beam_w = static_cast<int>(20 * scale);
+            const int note_r = max(3, static_cast<int>(6 * scale));
+            const int left_x = cx - static_cast<int>(9 * scale);
+            const int right_x = cx + static_cast<int>(11 * scale);
+            const int top_y = cy - static_cast<int>(16 * scale);
+            canvas.drawFastVLine(left_x, top_y, stem_h, color);
+            canvas.drawFastVLine(right_x, top_y - static_cast<int>(4 * scale), stem_h, color);
+            canvas.drawLine(left_x, top_y, right_x, top_y - static_cast<int>(4 * scale), color);
+            canvas.drawLine(left_x, top_y + static_cast<int>(5 * scale),
+                            right_x, top_y + static_cast<int>(1 * scale), color);
+            canvas.fillCircle(left_x - note_r / 2, cy + static_cast<int>(15 * scale), note_r, color);
+            canvas.fillCircle(right_x - note_r / 2, cy + static_cast<int>(11 * scale), note_r, color);
             break;
         }
 
@@ -311,10 +344,32 @@ void draw_footer(Display& canvas)
 }
 
 template <typename Display>
+void draw_status_corners(Display& canvas)
+{
+    const core::TimeManager& clock = home_status_time();
+    canvas.setTextSize(1);
+    canvas.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    canvas.setCursor(4, 4);
+    canvas.print(clock.isSynced() ? clock.getFormattedTime() : "--:--:--");
+
+    const core::WeatherData& weather = home_status_weather();
+    char weather_text[24];
+    if (weather.synced) {
+        snprintf(weather_text, sizeof(weather_text), "%dC %s", weather.tempC, weather.condition);
+    } else {
+        strcpy(weather_text, "--C");
+    }
+    const int width = canvas.textWidth(weather_text);
+    canvas.setCursor(max(0, SCREEN_W - width - 4), 4);
+    canvas.print(weather_text);
+}
+
+template <typename Display>
 void render_frame(Display& canvas, int focus_index, uint32_t now_ms)
 {
     canvas.fillScreen(TFT_BLACK);
     canvas.setTextSize(1);
+    draw_status_corners(canvas);
 
     int title_index = normalize_index(focus_index);
     if (!s_active) {

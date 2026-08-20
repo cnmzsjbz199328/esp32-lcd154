@@ -12,6 +12,7 @@
 #include "core/reminder.h"
 #include "core/time_manager.h"
 #include "ecosystem_protocol.h"
+#include "net/json_scan.h"
 #include "render/gfx_canvas.h"
 #include "services/http_json.h"
 
@@ -269,6 +270,29 @@ void test_unverified_diag_is_not_reported_as_pass() {
                           static_cast<int>(app.itemStatus(apps::NetDiagApp::ITEM_VOICE_WS)));
 }
 
+void test_music_json_array_scanner_keeps_fields_in_their_track() {
+    const char* json =
+        "{\"tracks\":["
+        "{\"name\":\"First {Mix}\",\"streamUrl\":\"/one\",\"durationSec\":123},"
+        "{\"name\":\"Second\",\"artist\":\"Artist\",\"streamUrl\":\"/two\"}]}";
+    const char* begin = nullptr;
+    const char* end = nullptr;
+    TEST_ASSERT_TRUE(net::find_json_array_element(json, "tracks", 0, begin, end));
+
+    char value[32]{};
+    TEST_ASSERT_TRUE(net::extract_json_string_in(begin, end, "name", value, sizeof(value)));
+    TEST_ASSERT_EQUAL_STRING("First {Mix}", value);
+    TEST_ASSERT_FALSE(net::extract_json_string_in(begin, end, "artist", value, sizeof(value)));
+    int32_t duration = 0;
+    TEST_ASSERT_TRUE(net::extract_json_int_in(begin, end, "durationSec", duration));
+    TEST_ASSERT_EQUAL_INT32(123, duration);
+
+    TEST_ASSERT_TRUE(net::find_json_array_element(json, "tracks", 1, begin, end));
+    TEST_ASSERT_TRUE(net::extract_json_string_in(begin, end, "artist", value, sizeof(value)));
+    TEST_ASSERT_EQUAL_STRING("Artist", value);
+    TEST_ASSERT_FALSE(net::find_json_array_element(json, "tracks", 2, begin, end));
+}
+
 } // namespace
 
 void setUp() {}
@@ -287,6 +311,7 @@ int main(int, char**) {
     RUN_TEST(test_network_rssi_drives_signal_bars);
     RUN_TEST(test_companion_ble_state_fixture_stays_within_256_bytes);
     RUN_TEST(test_unverified_diag_is_not_reported_as_pass);
+    RUN_TEST(test_music_json_array_scanner_keeps_fields_in_their_track);
     RUN_TEST(test_track_is_fixed_and_wraps_distances);
     RUN_TEST(test_game_counts_laps_and_freezes_after_finish);
     RUN_TEST(test_game_offroad_penalty_and_collision_cooldown_are_bounded);

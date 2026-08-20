@@ -5,8 +5,10 @@
 enum class HomeCarouselIcon {
     Settings,
     Gravity,
-    Dashboard,
-    Companion,
+    Science,
+    Reminder,
+    Radio,
+    Music,
     Xiaozhi,
     Racer,
     Starship,
@@ -24,7 +26,7 @@ enum class HomeCarouselHit {
     Next,
 };
 
-constexpr int HOME_CAROUSEL_ITEM_COUNT = 7;
+constexpr int HOME_CAROUSEL_ITEM_COUNT = 9;
 
 const HomeCarouselItem* home_carousel_items();
 int home_carousel_next_index(int index);

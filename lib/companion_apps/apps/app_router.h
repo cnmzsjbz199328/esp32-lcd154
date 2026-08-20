@@ -2,7 +2,6 @@
 #define APPS_APP_ROUTER_H
 
 #include "apps/iapp.h"
-#include "apps/dashboard/app_dashboard.h"
 #include "apps/science/app_science.h"
 #include "apps/reminder/app_reminder.h"
 #include "apps/voice_assistant/app_voice_assistant.h"
@@ -14,8 +13,7 @@
 namespace apps {
 
 enum class AppID {
-    DASHBOARD = 0,
-    SCIENCE_LAB,
+    SCIENCE_LAB = 0,
     REMINDER,
     VOICE_ASSISTANT,
     RADIO,
@@ -34,8 +32,8 @@ enum class AppID {
 class AppRouter {
 public:
     AppRouter() {
-        m_activeAppID = AppID::DASHBOARD;
-        m_activeApp = &m_dashboardApp;
+        m_activeAppID = AppID::SCIENCE_LAB;
+        m_activeApp = &m_scienceApp;
         m_activeApp->onEnter();
     }
 
@@ -52,7 +50,6 @@ public:
 
         m_activeAppID = newAppID;
         switch (newAppID) {
-            case AppID::DASHBOARD:       m_activeApp = &m_dashboardApp; break;
             case AppID::SCIENCE_LAB:     m_activeApp = &m_scienceApp;   break;
             case AppID::REMINDER:        m_activeApp = &m_reminderApp;   break;
             case AppID::VOICE_ASSISTANT: m_activeApp = &m_voiceApp;      break;
@@ -86,30 +83,13 @@ public:
 
     // Number of entries in AppID. Kept next to the enum so nextApp()/prevApp()
     // stay correct when a sub-app is added.
-    static constexpr uint8_t APP_COUNT = 7;
-
-    void nextApp() {
-        switchApp(static_cast<AppID>((static_cast<uint8_t>(m_activeAppID) + 1) % APP_COUNT));
-    }
-
-    void prevApp() {
-        const uint8_t i = static_cast<uint8_t>(m_activeAppID);
-        switchApp(static_cast<AppID>((i == 0) ? (APP_COUNT - 1) : (i - 1)));
-    }
+    static constexpr uint8_t APP_COUNT = 6;
 
     void onIntent(const core::Intent& intent) {
-        // APP_PREV/APP_NEXT are the router's own; forwarding them to the active
-        // app would let a sub-app that ignores them trap the user inside it.
-        if (intent.type == core::IntentType::APP_PREV) { prevApp(); return; }
-        if (intent.type == core::IntentType::APP_NEXT) { nextApp(); return; }
-
         if (m_activeApp) m_activeApp->onIntent(intent);
     }
 
     AppID getActiveAppID() const { return m_activeAppID; }
-
-    DashboardApp& getDashboardApp() { return m_dashboardApp; }
-    const DashboardApp& getDashboardApp() const { return m_dashboardApp; }
 
     RadioApp& getRadioApp() { return m_radioApp; }
     const RadioApp& getRadioApp() const { return m_radioApp; }
@@ -135,7 +115,6 @@ public:
     void setLinkState(core::LinkState state, uint8_t signalBars) {
         m_linkState = state;
         m_signalBars = signalBars;
-        m_dashboardApp.setLinkState(state, signalBars);
         m_netDiagApp.setLinkState(state, signalBars);
     }
 
@@ -143,13 +122,12 @@ public:
     uint8_t getSignalBars() const { return m_signalBars; }
 
 private:
-    AppID  m_activeAppID{AppID::DASHBOARD};
+    AppID  m_activeAppID{AppID::SCIENCE_LAB};
     IApp*  m_activeApp{nullptr};
 
     core::LinkState m_linkState{core::LinkState::DISCONNECTED};
     uint8_t         m_signalBars{0};
 
-    DashboardApp       m_dashboardApp;
     ScienceApp         m_scienceApp;
     ReminderApp        m_reminderApp;
     VoiceAssistantApp  m_voiceApp;

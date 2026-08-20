@@ -45,6 +45,10 @@ public:
     // A query has gone upstream; the card shows it while we wait.
     void beginSearch(const char* query);
 
+    // Local text being composed before submission. This does not start a
+    // request or change the state machine.
+    void setQueryDraft(const char* query);
+
     // Search came back with something playable.
     void setSearchResults(const core::MusicTrackItem* items, size_t count,
                           float selectionWindowSec = core::MUSIC_LISTEN_WINDOW_S);

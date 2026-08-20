@@ -38,6 +38,8 @@
 #include "xiaozhi_activation.h"
 #include "xiaozhi_ws_session.h"
 #include "companion_ui.h"
+#include "home_status.h"
+#include "apps/app_router.h"
 #include "racer_app.h"
 #include "starship_app.h"
 #include <esp_system.h>
@@ -67,9 +69,13 @@ enum class Page {
     Settings,
     WifiModal,
     AboutModal,
+    StatusModal,
     GravityDemo,
-    Dashboard,
-    CompanionApps,
+    ScienceLab,
+    Reminder,
+    NetDiagPage,
+    Radio,
+    Music,
     XiaozhiAi,
     Racer,
     Starship,
@@ -78,8 +84,10 @@ enum class Page {
 enum HomeItem {
     HOME_SETTINGS = 0,
     HOME_GRAVITY,
-    HOME_DASHBOARD,
-    HOME_COMPANION,
+    HOME_SCIENCE,
+    HOME_REMINDER,
+    HOME_RADIO,
+    HOME_MUSIC,
     HOME_XIAOZHI,
     HOME_RACER,
     HOME_STARSHIP,
@@ -88,8 +96,6 @@ enum HomeItem {
 
 static_assert(HOME_ITEM_COUNT == HOME_CAROUSEL_ITEM_COUNT,
               "Home business items and carousel items must stay aligned");
-
-constexpr uint32_t DASHBOARD_REFRESH_MS = 500;
 
 constexpr int SETTINGS_FIRST_Y = 18;
 constexpr int SETTINGS_ROW_H = 19;
@@ -123,15 +129,20 @@ enum SettingsItem {
     SET_BRIGHTNESS,
     SET_VOLUME,
     SET_ABOUT,
+    SET_NETDIAG,
+    SET_STATUS,
     SET_ITEM_COUNT,
 };
 
 Page s_page = Page::Home;
+Page s_companion_return_page = Page::Home;
 int s_home_focus = 0;
 int s_settings_focus = 0;
 uint8_t s_brightness = 100;
 uint8_t s_volume = 75;
 bool s_need_redraw = true;
+bool s_status_rendered = false;
+char s_music_query[32]{};
 XzActivationResult s_xz_activation = XzActivationResult::Pending;
 XzWsResult s_xz_ws = XzWsResult::Idle;
 bool s_xz_ws_started = false;
@@ -322,6 +333,10 @@ void render_settings() {
 
     draw_list_row(SETTINGS_FIRST_Y + SETTINGS_ROW_H * 3, "About & HW Diag",
                   s_settings_focus == SET_ABOUT, ListIcon::About);
+    draw_list_row(SETTINGS_FIRST_Y + SETTINGS_ROW_H * 4, "Net Diag",
+                  s_settings_focus == SET_NETDIAG, ListIcon::Wifi);
+    draw_list_row(SETTINGS_FIRST_Y + SETTINGS_ROW_H * 5, "Status",
+                  s_settings_focus == SET_STATUS, ListIcon::Dashboard);
 
     draw_footer("KEY:sel hold:back tap:select L/R:adjust");
 }
@@ -461,9 +476,19 @@ void render_about_modal() {
 // app; it reflects live link state the same way regardless of whether the
 // value is polled from this Home entry or forwarded to a remote client via
 // state.get -- there's no separate "remote" code path to keep in sync with.
-void render_dashboard() {
-    lcd.fillScreen(TFT_BLACK);
-    draw_header("Dashboard");
+void render_status_modal() {
+    constexpr int content_top = 18;
+    const int content_bottom = lcd.height() - 14;
+    if (!s_status_rendered) {
+        lcd.fillScreen(TFT_BLACK);
+        draw_header("Status");
+        draw_footer("KEY hold: back");
+        s_status_rendered = true;
+    } else {
+        // Keep the stable header/footer on screen while refreshing values.
+        lcd.fillRect(0, content_top, lcd.width(),
+                     content_bottom - content_top, TFT_BLACK);
+    }
 
     char line[40];
 
@@ -505,7 +530,6 @@ void render_dashboard() {
     lcd.setCursor(4, 100);
     lcd.print(line);
 
-    draw_footer("KEY hold: back");
 }
 
 void render_xiaozhi() {
@@ -568,15 +592,19 @@ void render_xiaozhi() {
     draw_footer("KEY hold: back");
 }
 
-void render(void) {
+void render_page(void) {
     switch (s_page) {
         case Page::Home:       render_home(); break;
         case Page::Settings:   render_settings(); break;
         case Page::WifiModal:  render_wifi_modal(); break;
         case Page::AboutModal: render_about_modal(); break;
+        case Page::StatusModal: render_status_modal(); break;
         case Page::GravityDemo: break;  // demo_gravity.cpp owns its own screen
-        case Page::Dashboard:  render_dashboard(); break;
-        case Page::CompanionApps: companion_ui_render(); break;
+        case Page::ScienceLab:
+        case Page::Reminder:
+        case Page::NetDiagPage:
+        case Page::Radio:
+        case Page::Music: companion_ui_render(); break;
         case Page::XiaozhiAi:  render_xiaozhi(); break;
         case Page::Racer:      break;  // racer_app owns its frame timing and drawing
         case Page::Starship:   break;  // starship_app owns its frame timing and drawing
@@ -604,11 +632,24 @@ void dispatch_key(const char* key, const char* char_val = "") {
                 } else if (s_home_focus == HOME_GRAVITY) {
                     s_page = Page::GravityDemo;
                     if (!bsp_demo_gravity_active()) bsp_demo_gravity_toggle();
-                } else if (s_home_focus == HOME_DASHBOARD) {
-                    s_page = Page::Dashboard;
-                } else if (s_home_focus == HOME_COMPANION) {
-                    s_page = Page::CompanionApps;
-                    companion_ui_begin();
+                } else if (s_home_focus == HOME_SCIENCE) {
+                    s_companion_return_page = Page::Home;
+                    s_page = Page::ScienceLab;
+                    companion_ui_enter(apps::AppID::SCIENCE_LAB);
+                } else if (s_home_focus == HOME_REMINDER) {
+                    s_companion_return_page = Page::Home;
+                    s_page = Page::Reminder;
+                    companion_ui_enter(apps::AppID::REMINDER);
+                } else if (s_home_focus == HOME_RADIO) {
+                    s_companion_return_page = Page::Home;
+                    s_page = Page::Radio;
+                    companion_ui_enter(apps::AppID::RADIO);
+                } else if (s_home_focus == HOME_MUSIC) {
+                    s_companion_return_page = Page::Home;
+                    s_music_query[0] = '\0';
+                    s_page = Page::Music;
+                    companion_ui_enter(apps::AppID::MUSIC);
+                    companion_ui_music_set_query_draft(s_music_query);
                 } else if (s_home_focus == HOME_XIAOZHI) {
                     xiaozhi_ws_abort();
                     s_xz_activation = XzActivationResult::Pending;
@@ -659,6 +700,13 @@ void dispatch_key(const char* key, const char* char_val = "") {
                     bsp_audio_set_volume(s_volume);
                 } else if (s_settings_focus == SET_ABOUT) {
                     s_page = Page::AboutModal;
+                } else if (s_settings_focus == SET_NETDIAG) {
+                    s_companion_return_page = Page::Settings;
+                    s_page = Page::NetDiagPage;
+                    companion_ui_enter(apps::AppID::NET_DIAG);
+                } else if (s_settings_focus == SET_STATUS) {
+                    s_status_rendered = false;
+                    s_page = Page::StatusModal;
                 }
             } else if (strcmp(key, "back") == 0) {
                 s_page = Page::Home;
@@ -718,8 +766,43 @@ void dispatch_key(const char* key, const char* char_val = "") {
             if (strcmp(key, "back") == 0) s_page = Page::Settings;
             break;
 
-        case Page::Dashboard:
-            if (strcmp(key, "back") == 0) s_page = Page::Home;
+        case Page::StatusModal:
+            if (strcmp(key, "back") == 0) s_page = Page::Settings;
+            break;
+
+        case Page::ScienceLab:
+        case Page::Reminder:
+        case Page::NetDiagPage:
+        case Page::Radio:
+            companion_ui_handle_key(key);
+            if (companion_ui_exit_requested()) {
+                companion_ui_end();
+                s_page = s_companion_return_page;
+            }
+            break;
+
+        case Page::Music:
+            if (companion_ui_music_awaiting_query()) {
+                const size_t len = strlen(s_music_query);
+                if (strcmp(key, "char") == 0 && char_val[0] != '\0' &&
+                    len < sizeof(s_music_query) - 1) {
+                    strncat(s_music_query, char_val, 1);
+                    companion_ui_music_set_query_draft(s_music_query);
+                } else if (strcmp(key, "backspace") == 0 && len > 0) {
+                    s_music_query[len - 1] = '\0';
+                    companion_ui_music_set_query_draft(s_music_query);
+                } else if (strcmp(key, "enter") == 0 && len > 0) {
+                    companion_ui_music_search(s_music_query);
+                } else if (strcmp(key, "back") == 0) {
+                    companion_ui_handle_key(key);
+                }
+            } else {
+                companion_ui_handle_key(key);
+            }
+            if (companion_ui_exit_requested()) {
+                companion_ui_end();
+                s_page = s_companion_return_page;
+            }
             break;
 
         case Page::XiaozhiAi:
@@ -730,13 +813,6 @@ void dispatch_key(const char* key, const char* char_val = "") {
                 s_xz_ws_started = false;
                 s_page = Page::Home;
             }
-            break;
-
-        case Page::CompanionApps:
-            // Local buttons and BLE semantic keys share this exact dispatch
-            // path. The adapter converts them to core::Intent before handing
-            // them to the hardware-neutral AppRouter.
-            companion_ui_handle_key(key);
             break;
 
         case Page::Racer:
@@ -871,8 +947,8 @@ void poll_touch(void) {
                 break;
 
             case Page::AboutModal:
+            case Page::StatusModal:
             case Page::GravityDemo:
-            case Page::Dashboard:
             case Page::XiaozhiAi:
             case Page::Home:
                 break;
@@ -885,7 +961,11 @@ void poll_touch(void) {
                 starship_app_handle_touch(p.x, p.y, true);
                 break;
 
-            case Page::CompanionApps: {
+            case Page::ScienceLab:
+            case Page::Reminder:
+            case Page::NetDiagPage:
+            case Page::Radio:
+            case Page::Music: {
                 core::Intent intent{};
                 intent.x = static_cast<int16_t>(p.x);
                 intent.y = static_cast<int16_t>(p.y);
@@ -893,10 +973,8 @@ void poll_touch(void) {
                 switch (p.gesture) {
                     case 0x01: intent.type = core::IntentType::SWIPE_UP; break;
                     case 0x02: intent.type = core::IntentType::SWIPE_DOWN; break;
-                    // Horizontal gestures are the global companion-app
-                    // carousel. Vertical gestures remain app-local cards.
-                    case 0x03: intent.type = core::IntentType::APP_PREV; break;
-                    case 0x04: intent.type = core::IntentType::APP_NEXT; break;
+                    case 0x03: intent.type = core::IntentType::SWIPE_LEFT; break;
+                    case 0x04: intent.type = core::IntentType::SWIPE_RIGHT; break;
                     case 0x05: intent.type = core::IntentType::TAP; break;
                     case 0x0B: intent.type = core::IntentType::DOUBLE_TAP; break;
                     case 0x0C: intent.type = core::IntentType::LONG_PRESS; break;
@@ -1067,11 +1145,13 @@ extern "C" void bsp_app_state_json(JsonObject& app) {
     // sits close to ecosystem_ble.cpp's 256-byte notify limit -- a 3rd field
     // here (home_focus) pushed a real run over it (268 B), truncating the
     // notify and hanging tools/ble_protocol_regression.py on state.get.
-    if (s_page == Page::CompanionApps && companion_ui_is_active()) {
+    if ((s_page == Page::ScienceLab || s_page == Page::Reminder ||
+         s_page == Page::NetDiagPage || s_page == Page::Radio ||
+         s_page == Page::Music) &&
+        companion_ui_active_app_name() != nullptr) {
         app.clear();
-        app["id"] = companion_ui_active_app_id();
+        app["id"] = companion_ui_active_app_name();
         app["state"] = "active";
-        app["focus"] = companion_ui_active_focus();
         return;
     }
     if (s_page == Page::Racer) {
@@ -1091,11 +1171,17 @@ extern "C" void bsp_app_state_json(JsonObject& app) {
 }
 
 extern "C" void bsp_text_prompt_state(JsonObject& state) {
-    if (s_page != Page::WifiModal || s_wifi_phase != WifiPhase::Password) return;
-    JsonObject prompt = state["text_prompt"].to<JsonObject>();
-    prompt["session"] = "wifi.password";
-    prompt["label"] = s_wifi_selected_ssid;
-    prompt["password"] = true;
+    if (s_page == Page::WifiModal && s_wifi_phase == WifiPhase::Password) {
+        JsonObject prompt = state["text_prompt"].to<JsonObject>();
+        prompt["session"] = "wifi.password";
+        prompt["label"] = s_wifi_selected_ssid;
+        prompt["password"] = true;
+    } else if (s_page == Page::Music && companion_ui_music_awaiting_query()) {
+        JsonObject prompt = state["text_prompt"].to<JsonObject>();
+        prompt["session"] = "music.search";
+        prompt["label"] = "Search";
+        prompt["password"] = false;
+    }
 }
 
 // ---- launcher entry points, called generically from src/main.cpp -------
@@ -1109,11 +1195,15 @@ bool bsp_interactive_test_active(void) {
 void bsp_interactive_test_step(void) {
     poll_local_buttons();
     poll_touch();
+    home_status_step();
 
-    if (s_page == Page::CompanionApps) {
-        if (companion_ui_consume_exit()) {
-            s_page = Page::Home;
-            home_carousel_set_focus(s_home_focus);
+    if (s_page == Page::ScienceLab || s_page == Page::Reminder ||
+        s_page == Page::NetDiagPage || s_page == Page::Radio ||
+        s_page == Page::Music) {
+        if (companion_ui_exit_requested()) {
+            companion_ui_end();
+            s_page = s_companion_return_page;
+            if (s_page == Page::Home) home_carousel_set_focus(s_home_focus);
             s_need_redraw = true;
         } else {
             companion_ui_step();
@@ -1162,11 +1252,9 @@ void bsp_interactive_test_step(void) {
         xiaozhi_poll();
     }
 
-    if (s_page == Page::Dashboard) {
-        // Live values (battery/IMU/BLE link/uptime), so this page redraws
-        // on a timer even with no key event, unlike every other page here.
+    if (s_page == Page::StatusModal) {
         static uint32_t last_refresh = 0;
-        if (millis() - last_refresh > DASHBOARD_REFRESH_MS) {
+        if (millis() - last_refresh > 500) {
             last_refresh = millis();
             s_need_redraw = true;
         }
@@ -1177,14 +1265,23 @@ void bsp_interactive_test_step(void) {
         s_need_redraw = true;
     }
 
-    if (s_need_redraw) render();
+    if (s_page == Page::Home) {
+        static uint32_t last_home_refresh = 0;
+        if (millis() - last_home_refresh >= 1000) {
+            last_home_refresh = millis();
+            s_need_redraw = true;
+        }
+    }
+
+    if (s_need_redraw) render_page();
 }
 
 void bsp_interactive_test_show_launcher(void) {
     show_startup_splash();
     start_saved_or_default_wifi();
+    home_status_begin();
     s_page = Page::Home;
     home_carousel_set_focus(s_home_focus);
     s_need_redraw = true;
-    render();
+    render_page();
 }
