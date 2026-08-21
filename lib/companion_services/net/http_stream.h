@@ -29,6 +29,10 @@ public:
     virtual bool isOpen() const = 0;
     virtual HttpResult lastResult() const = 0;
     virtual uint32_t contentLength() const { return 0; }
+    // Empty when the server didn't report one. bsp_mp3 uses this to refuse
+    // decoding streams it knows aren't MP3 (e.g. AAC) before they ever reach
+    // the Helix decoder -- see http_mp3_source.h.
+    virtual const char* contentType() const { return ""; }
 };
 
 struct ResolveResult {

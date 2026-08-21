@@ -24,6 +24,7 @@ public:
     bool isOpen() const override { return m_open; }
     HttpResult lastResult() const override { return m_result; }
     uint32_t contentLength() const override { return m_content_length; }
+    const char* contentType() const override { return m_content_type; }
 
 private:
 #if defined(ARDUINO)
@@ -32,6 +33,7 @@ private:
     bool m_open{false};
     HttpResult m_result{HttpResult::CONNECT_FAILED};
     uint32_t m_content_length{0};
+    char m_content_type[40]{};
 };
 
 }  // namespace net

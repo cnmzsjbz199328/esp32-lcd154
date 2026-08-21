@@ -21,6 +21,8 @@ HttpResult HttpStreamClient::open(const char* url)
     }
     m_http.setConnectTimeout(5000);
     m_http.setTimeout(8000);
+    static const char* kCollectHeaders[] = {"Content-Type"};
+    m_http.collectHeaders(kCollectHeaders, 1);
     if (!m_http.begin(url)) {
         Serial.printf("[http_stream] begin() rejected %s\n", url);
         m_result = HttpResult::BAD_URL;
@@ -35,6 +37,9 @@ HttpResult HttpStreamClient::open(const char* url)
     }
     const int length = m_http.getSize();
     m_content_length = length > 0 ? static_cast<uint32_t>(length) : 0;
+    strncpy(m_content_type, m_http.header("Content-Type").c_str(),
+            sizeof(m_content_type) - 1);
+    m_content_type[sizeof(m_content_type) - 1] = '\0';
     m_open = true;
     m_result = HttpResult::OK;
     return m_result;
@@ -81,6 +86,7 @@ void HttpStreamClient::close()
 #endif
     m_open = false;
     m_content_length = 0;
+    m_content_type[0] = '\0';
 }
 
 }  // namespace net
