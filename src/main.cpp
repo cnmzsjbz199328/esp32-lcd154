@@ -35,6 +35,7 @@ void bsp_interactive_test_show_launcher(void);
 uint32_t bsp_battery_mv(void);
 int bsp_battery_level(void);
 bool bsp_charge_raw(void);
+void bsp_aac_phase2_probe_step(void);
 #if BSP_DEMO_BENCH
 void bsp_bench_poll(void);
 void bsp_bench_banner(void);
@@ -251,6 +252,9 @@ void loop()
 
 #if !(defined(BSP_AUDIO_PIPELINE_APP) && BSP_AUDIO_PIPELINE_APP)
     ecp_ble_loop();
+#endif
+#if defined(BSP_AAC_MP4_PHASE2_PROBE) && BSP_AAC_MP4_PHASE2_PROBE
+    bsp_aac_phase2_probe_step();
 #endif
     esp_task_wdt_reset();  // Feed the watchdog
 

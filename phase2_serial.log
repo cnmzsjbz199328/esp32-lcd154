@@ -1,0 +1,76 @@
+ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0x15 (USB_UART_CHIP_RESET),boot:0x28 (SPI_FAST_FLASH_BOOT)
+Saved PC:0x4210533a
+SPIWP:0xee
+mode:DIO, clock div:1
+load:0x3fce3808,len:0x4bc
+load:0x403c9700,len:0xbd8
+load:0x403cc700,len:0x2a0c
+entry 0x403c98d0
+touch_lcd_154 v0.23.0 (draft) / api 1.0 / built Aug 21 2026
+touch_lcd_154 v0.23.0 (draft) / api 1.0 / built Aug 21 2026
+[audio] ready: 16000 Hz, vol=75
+[mic] ES7210 ready: MIC1+MIC2, gain=24dB
+[touch] CST816 ready: id=B6 proj=27 fw=01
+[PASS] PSRAM  8386183 B (8.0MB) rw1023KB OK
+[PASS] Flash  16.0MB
+[PASS] LCD    240x240 off0,0
+[PASS] I2C    15 18 40 6B | miss:- flaky:-
+[touch] CST816 ready: id=B6 proj=27 fw=01
+[WARN] Touch  CST816 idB6 proj27 fw01, 需手指确认
+[PASS] TpInt  IO48 静0/测54 沿
+[PASS] WiFi   9 APs, RSSI -52
+[PASS] Btn    idle B1 K1 P1
+[PASS] Bat    raw1372 x3=4113mV 100% chg1
+[WARN] Audio  ES8311 id 8311 确认, 已发声, 需耳朵确认
+[WARN] Mic    ES7210 peak90, 需对麦确认
+[PASS] SD     SDHC 29820MB rwOK
+[PASS] IMU    QMI8658C 确认(rev7C) |a|=988mg 重力自洽
+[WARN] ImuInt IO6 零沿 DRDY100帧, CTRL9握手2次未done
+10 PASS / 4 WARN / 0 FAIL
+[ 11963][I][ECP] advertising name=ECO-touch_lcd_154-858428 service=7e0d0001-7b83-4b74-9d5c-6b5851120001
+[interactive] launcher active - local input and BLE remote both drive the same UI
+[wifi] using saved credentials, connecting to SSID: Laban
+[home] PSRAM double buffer ready: 240x240 RGB565 x2
+[aac/mp4 probe] waiting for WiFi before Phase 2 probe
+[ 14546][W][ECP] state compacted 286 -> 191 B
+[ 14546][W][ECP] notify payload 191 B over negotiated limit 20; not notified
+[companion] 240x240 RGB565 frame buffer allocated in PSRAM
+[ 18484][E][Preferences.cpp:503] getBytesLength(): nvs_get_blob len fail: rem_v1 NOT_FOUND
+[ 18493][E][Preferences.cpp:503] getBytesLength(): nvs_get_blob len fail: rem_v1 NOT_FOUND
+[aac/mp4 probe] Phase 2 probe task started
+[aac/mp4 probe] stream 1 open
+[aac/mp4 probe] content-type=audio/mp4 length=10433130 staging=65536
+[aac/mp4 probe] box ftyp offset=0 size=28
+[aac/mp4 probe] box moov offset=28 size=43385
+[aac/mp4 probe] box free offset=43413 size=8
+[aac/mp4 probe] box mdat offset=43421 size=10389709
+[aac/mp4 probe] audio track=0 object=0x40 rate=44100 channels=2 samples=10633 dsi=5
+[aac/mp4 probe] ASC: 12 10 56 e5 00
+[aac/mp4 probe] frames offset/size/ts/dur 0:43429/683/0/1024 1:44112/758/1024/1024 2:44870/468/2048/1024 3:45338/1392/3072/1024 4:46730/558/4096/1024
+[aac/mp4 probe] checks monotonic=yes in_mdat=yes table_est=127761 psram_stage=65536 psram_delta_open=222356 psram_delta_total=290372
+[aac/mp4 probe] stream 1 done psram_free=8128299
+[aac/mp4 probe] stream 2 open
+[aac/mp4 probe] content-type=audio/mp4 length=10108226 staging=65536
+[aac/mp4 probe] box ftyp offset=0 size=28
+[aac/mp4 probe] box moov offset=28 size=44551
+[aac/mp4 probe] box free offset=44579 size=8
+[aac/mp4 probe] box mdat offset=44587 size=10063639
+[aac/mp4 probe] audio track=0 object=0x40 rate=44100 channels=2 samples=10909 dsi=5
+[aac/mp4 probe] ASC: 12 10 56 e5 00
+[aac/mp4 probe] frames offset/size/ts/dur 0:44595/23/0/1024 1:44618/6/1024/1024 2:44624/6/2048/1024 3:44630/6/3072/1024 4:44636/6/4096/1024
+[aac/mp4 probe] checks monotonic=yes in_mdat=yes table_est=131065 psram_stage=65536 psram_delta_open=223212 psram_delta_total=293420
+[aac/mp4 probe] stream 2 done psram_free=8130627
+[aac/mp4 probe] Phase 2 probe task finished
+[ 19541][W][ECP] state compacted 363 -> 193 B
+[ 24547][W][ECP] state compacted 363 -> 193 B
+[ 29548][W][ECP] state compacted 288 -> 193 B
+[ 34570][W][ECP] state compacted 288 -> 193 B
+[http_mp3] refusing non-MP3 stream (Content-Type: audio/mp4) https://esp32-cyber-backend.tj15982183241.workers.dev/api/music/stream?url=https%3A%2F%2Faac.saavncdn.com%2F562%2Fbb1f878f9f4ecfa1eb2aa23c4bd5899a_320.mp4
+[mp3] end: 0 PCM frames, 0 bad frames, 0 starves, state=open error
+[ 39590][W][ECP] state compacted 288 -> 193 B
+[ 44620][W][ECP] state compacted 288 -> 193 B
+[ 49646][W][ECP] state compacted 288 -> 193 B
+[ 54663][W][ECP] state compacted 288 -> 193 B
+[ 59689][W][ECP] state compacted 288 -> 193 B
