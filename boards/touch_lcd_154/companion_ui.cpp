@@ -229,11 +229,17 @@ private:
             if (mp3_state == Mp3State::PLAYING) {
                 // Real playback position, polled every frame; the progress bar
                 // only ever moves because the decoder actually produced PCM.
-                const uint32_t rate = bsp_mp3_sample_rate();
-                if (rate > 0) {
-                    const uint16_t current_sec =
-                        static_cast<uint16_t>(bsp_mp3_frames_decoded() / rate);
-                    app.onPlaybackProgress(current_sec, 0);
+                // Gated on the app's own state (not just the decoder's) so a
+                // pause that hasn't reached the still-PLAYING decoder yet
+                // doesn't get reported as progress -- onPlaybackProgress()
+                // would otherwise flip a fresh PAUSED back to PLAYING.
+                if (state == core::MusicState::PLAYING) {
+                    const uint32_t rate = bsp_mp3_sample_rate();
+                    if (rate > 0) {
+                        const uint16_t current_sec =
+                            static_cast<uint16_t>(bsp_mp3_frames_decoded() / rate);
+                        app.onPlaybackProgress(current_sec, 0);
+                    }
                 }
             } else if (mp3_state != m_last_music_mp3_state) {
                 if (mp3_state == Mp3State::DONE) {
