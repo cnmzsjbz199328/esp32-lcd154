@@ -12,8 +12,10 @@
 #include "core/input_mapping.h"
 #include "display.h"
 #include "http_mp3_source.h"
+#include "net/http_stream.h"
 #include "nvs_settings.h"
 #include "home_status.h"
+#include "services/backend_config.h"
 #include "services/diag_service.h"
 #include "services/music_service.h"
 #include "services/radio_task.h"
@@ -267,8 +269,12 @@ private:
         // a paused live station.
         if (state == core::MusicState::PLAYING && m_last_music_state != state) {
             const core::MusicTrackItem& track = app.getResult(app.getSelectedIndex());
-            m_music_source.reset(track.streamUrl);
-            if (track.streamUrl[0] == '\0' ||
+            char stream_url[net::MAX_URL_LEN]{};
+            const bool joined = net::join_backend_url(
+                companion::services::backend_base_url(), track.streamUrl,
+                stream_url, sizeof(stream_url));
+            m_music_source.reset(joined ? stream_url : "");
+            if (!joined ||
                 !bsp_mp3_play_source(&m_music_source, core::AudioOwner::MUSIC)) {
                 app.onPlaybackError(core::MusicError::STREAM_FAILED);
                 m_dirty = true;
