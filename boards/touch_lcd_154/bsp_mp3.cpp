@@ -3,12 +3,14 @@
 #include <Arduino.h>
 #include <SD_MMC.h>
 #include <atomic>
+#include <esp_heap_caps.h>
 #include <string.h>
 
 #include "audio.h"
 #include "audio_owner.h"
 #include "libhelix/mp3dec.h"
 #include "sdcard.h"
+#include "spsc_byte_ring.h"
 
 namespace {
 
@@ -17,9 +19,22 @@ constexpr size_t INPUT_SIZE = 4096;
 constexpr size_t REFILL_THRESHOLD = 2048;
 constexpr uint32_t STARVE_WAIT_MS = 10;
 constexpr uint32_t STARVE_LIMIT = 500;
+// Phase 6 step 3: network reads happen on a separate feeder task, off the
+// decode/I2S-write task, so a slow read only drains this buffer instead of
+// stalling PCM output directly. ~1-2s of audio at typical bitrates.
+constexpr size_t RING_BYTES = 32 * 1024;
+constexpr uint32_t FEED_IDLE_DELAY_MS = 2;
 
 HMP3Decoder s_decoder = nullptr;
 TaskHandle_t s_task = nullptr;
+TaskHandle_t s_feed_task = nullptr;
+SpscByteRing s_ring;
+uint8_t* s_ring_buf = nullptr;
+// Written only by the feeder task, read only by the decode task.
+std::atomic<Mp3Source*> s_feed_source{nullptr};
+std::atomic<bool> s_feed_idle{true};
+std::atomic<bool> s_feed_more{true};
+std::atomic<bool> s_feed_failed{false};
 // Shared across every decode backend -- see audio_owner.h. Do not add a
 // module-local AudioArbiter/mutex here; that would let bsp_mp3 and bsp_aac
 // each believe they independently own the I2S output.
@@ -113,12 +128,58 @@ void release_owner_if_current(uint32_t sequence, core::AudioOwner owner)
     xSemaphoreGive(bsp_audio_owner_mutex());
 }
 
+// Runs forever on its own task. Owns every call into the active Mp3Source
+// (the decode task never touches `source` directly once playback starts) so
+// a stalled network/SD read only affects how full the ring is, not whether
+// PCM keeps flowing to I2S.
+void feed_task_entry(void*)
+{
+    uint8_t scratch[512];
+    for (;;) {
+        Mp3Source* source = s_feed_source.load(std::memory_order_acquire);
+        if (!source) {
+            s_feed_idle.store(true, std::memory_order_release);
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+        s_feed_idle.store(false, std::memory_order_release);
+
+        const size_t space = s_ring.available_for_write();
+        if (space == 0) {
+            vTaskDelay(pdMS_TO_TICKS(FEED_IDLE_DELAY_MS));
+            continue;
+        }
+        const size_t want = space < sizeof(scratch) ? space : sizeof(scratch);
+        const size_t got = source->read(scratch, want);
+        if (got > 0) {
+            s_ring.push(scratch, got);
+            continue;
+        }
+        if (source->more()) {
+            vTaskDelay(pdMS_TO_TICKS(FEED_IDLE_DELAY_MS));
+            continue;
+        }
+        s_feed_more.store(false, std::memory_order_release);
+        s_feed_failed.store(source->failed(), std::memory_order_release);
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
 Mp3State decode(Mp3Source* source)
 {
     reset_diagnostics();
     if (!source || !bsp_audio_ready()) {
         return Mp3State::ERROR_AUDIO;
     }
+
+    // Hand the source over to the feeder task before touching the ring --
+    // reset() is only safe while the feeder is parked (source == nullptr),
+    // which release_owner_if_current()/the tail of the previous decode()
+    // call guarantees by the time this one starts.
+    s_ring.reset();
+    s_feed_more.store(true, std::memory_order_release);
+    s_feed_failed.store(false, std::memory_order_release);
+    s_feed_source.store(source, std::memory_order_release);
 
     s_state.store(Mp3State::PLAYING, std::memory_order_release);
     Mp3State result = Mp3State::PLAYING;
@@ -135,12 +196,12 @@ Mp3State decode(Mp3Source* source)
                 memmove(s_input, read_ptr, bytes_left);
             }
             read_ptr = s_input;
-            const size_t read = source->read(s_input + bytes_left,
-                                             INPUT_SIZE - bytes_left);
+            const size_t read = s_ring.pop(s_input + bytes_left,
+                                          INPUT_SIZE - bytes_left);
             if (read > 0) {
                 bytes_left += read;
                 consecutive_starves = 0;
-            } else if (source->more()) {
+            } else if (s_feed_more.load(std::memory_order_acquire)) {
                 if (bytes_left < 128) {
                     s_starves.fetch_add(1, std::memory_order_relaxed);
                     if (++consecutive_starves > STARVE_LIMIT) {
@@ -152,7 +213,7 @@ Mp3State decode(Mp3Source* source)
                     continue;
                 }
             } else if (bytes_left < 128) {
-                if (source->failed()) result = Mp3State::ERROR_OPEN;
+                if (s_feed_failed.load(std::memory_order_acquire)) result = Mp3State::ERROR_OPEN;
                 break;
             }
         }
@@ -227,6 +288,15 @@ Mp3State decode(Mp3Source* source)
         }
         s_frames.fetch_add(static_cast<uint32_t>(frame_count),
                            std::memory_order_relaxed);
+    }
+
+    // Take `source` back from the feeder task before returning -- callers
+    // (task_entry's SD path, companion_ui.cpp's network path) may close or
+    // free it right after decode() returns, and it must not still be
+    // touched from the feeder task's thread by then.
+    s_feed_source.store(nullptr, std::memory_order_release);
+    while (!s_feed_idle.load(std::memory_order_acquire)) {
+        vTaskDelay(pdMS_TO_TICKS(1));
     }
 
     if (amplifier_on) {
@@ -347,10 +417,39 @@ bool bsp_mp3_start(void)
         Serial.println("[mp3] MP3InitDecoder failed");
         return false;
     }
+    s_ring_buf = static_cast<uint8_t*>(
+        heap_caps_malloc(RING_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!s_ring_buf) {
+        Serial.println("[mp3] PSRAM ring buffer allocation failed");
+        MP3FreeDecoder(s_decoder);
+        s_decoder = nullptr;
+        return false;
+    }
+    s_ring.init(s_ring_buf, RING_BYTES);
+
+    // Feeder stays on core 0 with the WiFi/BT stack it blocks against;
+    // decode+I2S-write moves to core 1 so WiFi-side scheduling jitter can
+    // no longer stall PCM output directly (Phase 6 step 3).
+    TaskHandle_t feed_task = nullptr;
+    if (xTaskCreatePinnedToCore(feed_task_entry, "mp3_feed", 4096, nullptr, 1,
+                                &feed_task, 0) != pdPASS || !feed_task) {
+        Serial.println("[mp3] feeder task creation failed");
+        heap_caps_free(s_ring_buf);
+        s_ring_buf = nullptr;
+        MP3FreeDecoder(s_decoder);
+        s_decoder = nullptr;
+        return false;
+    }
+    s_feed_task = feed_task;
+
     TaskHandle_t task = nullptr;
     if (xTaskCreatePinnedToCore(task_entry, "mp3_decode", 8192, nullptr, 2,
-                                &task, 0) != pdPASS || !task) {
+                                &task, 1) != pdPASS || !task) {
         Serial.println("[mp3] decoder task creation failed");
+        vTaskDelete(feed_task);
+        s_feed_task = nullptr;
+        heap_caps_free(s_ring_buf);
+        s_ring_buf = nullptr;
         MP3FreeDecoder(s_decoder);
         s_decoder = nullptr;
         return false;

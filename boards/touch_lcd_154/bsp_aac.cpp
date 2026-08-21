@@ -11,6 +11,7 @@
 #include "audio_owner.h"
 #include "libhelix_aac/aacdec.h"
 #include "net/http_stream_client.h"
+#include "spsc_byte_ring.h"
 
 namespace {
 
@@ -65,6 +66,13 @@ namespace {
 // ---------------------------------------------------------------------------
 
 constexpr size_t STAGING_BYTES = 64 * 1024;
+// Phase 6 step 1: read-ahead ring buffer for the post-staging frame stream.
+// ~1.6s of encoded audio at the 320kbps streams this backend targets, filled
+// several frames ahead of what the decoder consumes so a single network
+// round-trip serves many small AAC frames instead of one tiny read per
+// frame (the root cause of choppy playback -- see Phase 6 in
+// AAC_MP4_PHASE1B_IMPLEMENTATION_PLAN.md).
+constexpr size_t RING_BYTES = 64 * 1024;
 constexpr uint32_t READ_TIMEOUT_MS = 15000;
 constexpr uint32_t READ_IDLE_DELAY_MS = 5;
 constexpr uint32_t HANDLER_SOUN = 0x736f756e;
@@ -191,6 +199,14 @@ std::atomic<uint8_t> s_channels{0};
 std::atomic<uint32_t> s_bad_frames{0};
 std::atomic<uint32_t> s_starves{0};
 
+// Phase 6 step 3: network reads for the active Mp4FrameSource run on this
+// separate task, off the decode/I2S-write task (see Mp4FrameSource::feed_step()
+// / consume() above).
+TaskHandle_t s_feed_task = nullptr;
+class Mp4FrameSource;
+std::atomic<Mp4FrameSource *> s_feed_target{nullptr};
+std::atomic<bool> s_feed_idle{true};
+
 char s_requested_url[256]{};
 core::AudioOwner s_requested_owner{core::AudioOwner::NONE};
 
@@ -230,7 +246,17 @@ public:
             return false;
         }
         m_staged_bytes = STAGING_BYTES;
-        m_stream_pos = STAGING_BYTES;
+        m_ring_buf = static_cast<uint8_t *>(
+            heap_caps_malloc(RING_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!m_ring_buf) {
+            Serial.println("[aac] PSRAM ring buffer allocation failed");
+            close();
+            m_failed = true;
+            return false;
+        }
+        m_ring.init(m_ring_buf, RING_BYTES);
+        m_ring_base = STAGING_BYTES;
+        m_more.store(true, std::memory_order_relaxed);
         return true;
     }
 
@@ -240,19 +266,29 @@ public:
             heap_caps_free(m_staged);
             m_staged = nullptr;
         }
+        if (m_ring_buf) {
+            heap_caps_free(m_ring_buf);
+            m_ring_buf = nullptr;
+        }
         m_stream.close();
     }
 
     uint32_t content_length() const { return m_content_length; }
     uint8_t *staged_data() const { return m_staged; }
     size_t staged_bytes() const { return m_staged_bytes; }
-    bool failed() const { return m_failed; }
+    bool failed() const { return m_failed.load(std::memory_order_acquire); }
 
     // Fetches exactly `frame_bytes` starting at absolute file `offset`. A
     // frame may straddle the staged/network boundary (its first bytes came
     // in with the initial STAGING_BYTES stage, its tail didn't) -- that is
     // the common case for whichever frame first crosses byte STAGING_BYTES,
     // not an edge case, so both halves are served explicitly below.
+    //
+    // Everything past the staged region comes out of `m_ring`, which a
+    // separate feeder task (feed_step() below) keeps filled from the
+    // network -- this task (the decode task) never blocks on the network
+    // itself past this point, only on the ring having enough bytes buffered
+    // (Phase 6 step 3: decouples network stalls from I2S feed timing).
     bool read_frame(uint64_t offset, unsigned frame_bytes, uint8_t *dst, size_t dst_cap)
     {
         if (frame_bytes == 0 || frame_bytes > dst_cap) return false;
@@ -265,32 +301,63 @@ public:
         }
         const unsigned remaining_len = frame_bytes - static_cast<unsigned>(staged_len);
         if (remaining_len == 0) return true;
+        if (remaining_len > RING_BYTES) {
+            Serial.printf("[aac] frame remainder %u exceeds ring capacity %u\n",
+                          remaining_len, static_cast<unsigned>(RING_BYTES));
+            m_failed.store(true, std::memory_order_release);
+            return false;
+        }
 
         const uint64_t remaining_start = offset + staged_len;
-        if (remaining_start < m_stream_pos) {
-            Serial.printf("[aac] frame offset %llu behind stream position %llu (no rewind)\n",
+        if (remaining_start < m_ring_base) {
+            Serial.printf("[aac] frame offset %llu behind ring position %llu (no rewind)\n",
                           static_cast<unsigned long long>(remaining_start),
-                          static_cast<unsigned long long>(m_stream_pos));
-            m_failed = true;
+                          static_cast<unsigned long long>(m_ring_base));
+            m_failed.store(true, std::memory_order_release);
             return false;
         }
-        uint64_t skip = remaining_start - m_stream_pos;
-        uint8_t scratch[256];
-        while (skip > 0) {
-            const size_t chunk = skip < sizeof(scratch) ? static_cast<size_t>(skip) : sizeof(scratch);
-            if (!read_exact(scratch, chunk)) {
-                m_failed = true;
-                return false;
-            }
-            skip -= chunk;
-            m_stream_pos += chunk;
+
+        // Drop any bytes the sample table skips over (padding between
+        // frames), then fetch the frame's own bytes -- both are just a
+        // consume of N bytes from the ring, discarding in the skip case.
+        const uint64_t skip = remaining_start - m_ring_base;
+        if (skip > 0) {
+            if (!consume(skip, nullptr)) return false;
+            m_ring_base += skip;
         }
-        if (!read_exact(dst + staged_len, remaining_len)) {
-            m_failed = true;
-            return false;
-        }
-        m_stream_pos += remaining_len;
+        if (!consume(remaining_len, dst + staged_len)) return false;
+        m_ring_base += remaining_len;
         return true;
+    }
+
+    // Producer side: called only from the feeder task. Pushes one bounded
+    // chunk into the ring, or idles briefly if the ring is full or the
+    // network has nothing ready yet.
+    void feed_step()
+    {
+        if (m_failed.load(std::memory_order_acquire) ||
+            !m_more.load(std::memory_order_acquire)) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            return;
+        }
+        const size_t space = m_ring.available_for_write();
+        if (space == 0) {
+            vTaskDelay(pdMS_TO_TICKS(2));
+            return;
+        }
+        uint8_t scratch[1024];
+        const size_t want = space < sizeof(scratch) ? space : sizeof(scratch);
+        const size_t got = m_stream.read(scratch, want);
+        if (got > 0) {
+            m_ring.push(scratch, got);
+            return;
+        }
+        if (m_stream.lastResult() == net::HttpResult::ENDED ||
+            m_stream.lastResult() == net::HttpResult::READ_FAILED) {
+            m_more.store(false, std::memory_order_release);
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(2));
     }
 
 private:
@@ -314,13 +381,60 @@ private:
         return true;
     }
 
+    // Consumer side: blocks (with a starve timeout) until `n` bytes have
+    // been popped from the ring. `dst` may be null to discard (skip) them.
+    bool consume(size_t n, uint8_t *dst)
+    {
+        size_t done = 0;
+        uint32_t started = millis();
+        while (done < n) {
+            const size_t got = m_ring.pop(dst ? dst + done : nullptr, n - done);
+            if (got > 0) {
+                done += got;
+                started = millis();
+                continue;
+            }
+            if (m_failed.load(std::memory_order_acquire)) return false;
+            if (!m_more.load(std::memory_order_acquire) &&
+                m_ring.available_for_read() == 0) {
+                m_failed.store(true, std::memory_order_release);
+                return false;
+            }
+            if (millis() - started > READ_TIMEOUT_MS) {
+                m_failed.store(true, std::memory_order_release);
+                return false;
+            }
+            vTaskDelay(pdMS_TO_TICKS(READ_IDLE_DELAY_MS));
+        }
+        return true;
+    }
+
     net::HttpStreamClient m_stream;
     uint8_t *m_staged{nullptr};
     size_t m_staged_bytes{0};
-    uint64_t m_stream_pos{0};
+    SpscByteRing m_ring;
+    uint8_t *m_ring_buf{nullptr};
+    uint64_t m_ring_base{0};
     uint32_t m_content_length{0};
-    bool m_failed{false};
+    std::atomic<bool> m_more{true};
+    std::atomic<bool> m_failed{false};
 };
+
+// Runs forever on its own task, off the decode task, so a stalled network
+// read only affects ring fill level, never I2S output timing directly.
+void feed_task_entry(void *)
+{
+    for (;;) {
+        Mp4FrameSource *target = s_feed_target.load(std::memory_order_acquire);
+        if (!target) {
+            s_feed_idle.store(true, std::memory_order_release);
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+        s_feed_idle.store(false, std::memory_order_release);
+        target->feed_step();
+    }
+}
 
 void reset_diagnostics()
 {
@@ -439,6 +553,11 @@ AacState decode(const char *url)
     bsp_audio_amp(true);
     amplifier_on = true;
 
+    // Hand the source over to the feeder task for the frame loop below --
+    // only it calls into net::HttpStreamClient from here until it's taken
+    // back further down, avoiding two tasks touching the stream at once.
+    s_feed_target.store(&source, std::memory_order_release);
+
     uint32_t consecutive_bad = 0;
     for (unsigned i = 0; i < track.sample_count; ++i) {
         if (s_stop_requested.load(std::memory_order_acquire)) break;
@@ -496,6 +615,14 @@ AacState decode(const char *url)
             break;
         }
         s_frames.fetch_add(static_cast<uint32_t>(frame_count), std::memory_order_relaxed);
+    }
+
+    // Take the source back from the feeder task before source.close() runs
+    // below -- it must not still be touching net::HttpStreamClient once
+    // this function frees it.
+    s_feed_target.store(nullptr, std::memory_order_release);
+    while (!s_feed_idle.load(std::memory_order_acquire)) {
+        vTaskDelay(pdMS_TO_TICKS(1));
     }
 
     if (amplifier_on) {
@@ -612,12 +739,27 @@ bool bsp_aac_start(void)
         Serial.println("[aac] AACInitDecoder failed");
         return false;
     }
+    // Feeder stays on core 0 with the WiFi/BT stack it blocks against;
+    // decode+I2S-write moves to core 1 so WiFi-side scheduling jitter can
+    // no longer stall PCM output directly (Phase 6 step 3).
+    TaskHandle_t feed_task = nullptr;
+    if (xTaskCreatePinnedToCore(feed_task_entry, "aac_feed", 4096, nullptr, 1,
+                                &feed_task, 0) != pdPASS || !feed_task) {
+        Serial.println("[aac] feeder task creation failed");
+        AACFreeDecoder(s_decoder);
+        s_decoder = nullptr;
+        return false;
+    }
+    s_feed_task = feed_task;
+
     TaskHandle_t task = nullptr;
     // Deeper AAC call stack than MP3's 8192B (parent plan's Phase 1A note);
     // confirm the real high-water mark via the per-track log line above.
     if (xTaskCreatePinnedToCore(task_entry, "aac_decode", 16384, nullptr, 2,
-                                &task, 0) != pdPASS || !task) {
+                                &task, 1) != pdPASS || !task) {
         Serial.println("[aac] decoder task creation failed");
+        vTaskDelete(feed_task);
+        s_feed_task = nullptr;
         AACFreeDecoder(s_decoder);
         s_decoder = nullptr;
         return false;
