@@ -59,7 +59,6 @@ public:
         m_router.setLinkState(home_status_link_state(), home_status_signal_bars());
         m_router.onUpdate(delta);
         update_radio();
-        reject_unsupported_music_playback();
         update_music();
         update_diagnostics(WiFi.status() == WL_CONNECTED);
         check_reminders();
@@ -86,7 +85,6 @@ public:
             return;
         }
         m_router.onIntent(intent);
-        reject_unsupported_music_playback();
         m_dirty = true;
     }
 
@@ -213,23 +211,64 @@ private:
         core::MusicTrackItem items[core::MUSIC_MAX_RESULTS]{};
         size_t count = 0;
         core::MusicError error = core::MusicError::NONE;
-        if (!m_music.consume(items, count, error)) return;
-        if (error == core::MusicError::NONE && count > 0) {
-            m_router.getMusicApp().setSearchResults(items, count);
-        } else {
-            m_router.getMusicApp().setSearchFailed(
-                error == core::MusicError::NONE ? core::MusicError::NO_RESULTS : error);
-        }
-        m_dirty = true;
-    }
-
-    void reject_unsupported_music_playback() {
-        auto& app = m_router.getMusicApp();
-        if (m_router.getActiveAppID() == apps::AppID::MUSIC &&
-            app.getState() == core::MusicState::PLAYING) {
-            app.onPlaybackError(core::MusicError::STREAM_FAILED);
+        if (m_music.consume(items, count, error)) {
+            if (error == core::MusicError::NONE && count > 0) {
+                m_router.getMusicApp().setSearchResults(items, count);
+            } else {
+                m_router.getMusicApp().setSearchFailed(
+                    error == core::MusicError::NONE ? core::MusicError::NO_RESULTS : error);
+            }
             m_dirty = true;
         }
+
+        auto& app = m_router.getMusicApp();
+        const core::MusicState state = app.getState();
+
+        if (bsp_mp3_owner() == core::AudioOwner::MUSIC) {
+            const Mp3State mp3_state = bsp_mp3_state();
+            if (mp3_state == Mp3State::PLAYING) {
+                // Real playback position, polled every frame; the progress bar
+                // only ever moves because the decoder actually produced PCM.
+                const uint32_t rate = bsp_mp3_sample_rate();
+                if (rate > 0) {
+                    const uint16_t current_sec =
+                        static_cast<uint16_t>(bsp_mp3_frames_decoded() / rate);
+                    app.onPlaybackProgress(current_sec, 0);
+                }
+            } else if (mp3_state != m_last_music_mp3_state) {
+                if (mp3_state == Mp3State::DONE) {
+                    app.onPlaybackEnded();
+                } else if (mp3_state == Mp3State::ERROR_OPEN ||
+                           mp3_state == Mp3State::ERROR_DECODE ||
+                           mp3_state == Mp3State::ERROR_AUDIO) {
+                    app.onPlaybackError(core::MusicError::STREAM_FAILED);
+                }
+                m_dirty = true;
+            }
+            m_last_music_mp3_state = mp3_state;
+        }
+
+        // selectTrack()/resume both land the app in PLAYING optimistically;
+        // any transition into it (a newly chosen track, or PAUSED -> PLAYING
+        // from the confirm key) is this device's cue to actually start the
+        // decoder on that track's stream. A track never truly "resumes" mid
+        // stream -- there is nowhere buffered to resume from -- so this
+        // restarts it from the top, the same simplification radio makes for
+        // a paused live station.
+        if (state == core::MusicState::PLAYING && m_last_music_state != state) {
+            const core::MusicTrackItem& track = app.getResult(app.getSelectedIndex());
+            m_music_source.reset(track.streamUrl);
+            if (track.streamUrl[0] == '\0' ||
+                !bsp_mp3_play_source(&m_music_source, core::AudioOwner::MUSIC)) {
+                app.onPlaybackError(core::MusicError::STREAM_FAILED);
+                m_dirty = true;
+            }
+        }
+        if (state != core::MusicState::PLAYING && m_last_music_state != state &&
+            bsp_mp3_owner() == core::AudioOwner::MUSIC) {
+            bsp_mp3_stop(core::AudioOwner::MUSIC);
+        }
+        m_last_music_state = state;
     }
 
     void update_diagnostics(bool wifi_connected) {
@@ -328,6 +367,9 @@ private:
     HttpMp3Source m_radio_source;
     uint32_t m_radio_request_seq{0};
     char m_radio_request_preset[32]{};
+    core::MusicState m_last_music_state{core::MusicState::IDLE_LISTENING};
+    Mp3State m_last_music_mp3_state{Mp3State::IDLE};
+    HttpMp3Source m_music_source;
     uint32_t m_last_update_ms{0};
     uint32_t m_last_render_ms{0};
     bool m_started{false};
