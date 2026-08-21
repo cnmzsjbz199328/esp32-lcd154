@@ -149,6 +149,7 @@ Mp3State decode(Mp3Source* source)
                     continue;
                 }
             } else if (bytes_left < 128) {
+                if (source->failed()) result = Mp3State::ERROR_OPEN;
                 break;
             }
         }

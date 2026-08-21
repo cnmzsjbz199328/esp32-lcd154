@@ -21,6 +21,10 @@ struct Mp3Source {
     virtual ~Mp3Source() = default;
     virtual size_t read(uint8_t* dst, size_t len) = 0;
     virtual bool more() = 0;
+    // True once the source has given up trying to open/read and will never
+    // produce data. Lets decode() report ERROR_OPEN instead of a silent
+    // DONE when a network source never connected.
+    virtual bool failed() const { return false; }
 };
 
 // Lazily creates the single decoder worker. Repeated calls are safe.
