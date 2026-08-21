@@ -3,28 +3,35 @@
 #include <ctype.h>
 #include <string.h>
 
+#include "bsp_aac.h"
 #include "bsp_mp3.h"
 #include "net/http_stream_client.h"
 
 namespace {
 
-// The Helix decoder vendored into bsp_mp3.cpp only understands raw MP3
-// frames. Music search results resolve through a backend proxy that can
-// hand back other formats verbatim (observed in practice: JioSaavn CDN
-// links reporting Content-Type audio/mp4 for AAC-in-MP4 audio) -- feeding
-// that into MP3FindSyncWord/MP3Decode found spurious sync words and
-// crashed the decode task with a stack canary trip. Block known non-MP3
-// types by Content-Type before a single byte reaches the decoder; an
-// empty/unset header (common on plain radio streams) is let through
-// unchanged since that's the pre-existing, already-verified behavior.
-bool content_type_blocks_mp3_decode(const char* content_type)
+// True if `text` -- a Content-Type header, or (see route_music_url() below)
+// a resolved stream URL -- names a format the MP3 decoder can't handle.
+// Same substring check works for both: JioSaavn's resolved URLs embed the
+// real codec/container in plain text even through the backend proxy wrapper
+// (".../api/music/stream?url=https%3A%2F%2Faac.saavncdn.com%2F.../xxx_320.mp4"
+// contains literal "aac" and "mp4"), so checking URL text answers the same
+// question a live Content-Type probe would, without opening a connection
+// just to ask.
+//
+// Originally Content-Type-only: the Helix decoder vendored into
+// bsp_mp3.cpp only understands raw MP3 frames, and feeding it AAC-in-MP4
+// bytes found spurious sync words and crashed the decode task with a stack
+// canary trip. An empty/unset string (common on plain radio streams, and on
+// URLs with no recognizable extension) is let through unchanged -- that's
+// the pre-existing, already-verified default.
+bool text_names_non_mp3_format(const char* text)
 {
-    if (!content_type || content_type[0] == '\0') return false;
+    if (!text || text[0] == '\0') return false;
     static const char* kBlocked[] = {"aac", "mp4", "m4a", "ogg", "opus", "flac", "wav"};
-    char lower[40];
+    char lower[net::MAX_URL_LEN];  // sized for the URL caller; headers are much shorter
     size_t n = 0;
-    for (; content_type[n] != '\0' && n < sizeof(lower) - 1; ++n) {
-        lower[n] = static_cast<char>(tolower(static_cast<unsigned char>(content_type[n])));
+    for (; text[n] != '\0' && n < sizeof(lower) - 1; ++n) {
+        lower[n] = static_cast<char>(tolower(static_cast<unsigned char>(text[n])));
     }
     lower[n] = '\0';
     for (const char* needle : kBlocked) {
@@ -53,7 +60,7 @@ public:
     {
         if (m_state == State::NOT_STARTED) {
             const bool opened = m_stream.open(m_url) == net::HttpResult::OK;
-            if (opened && content_type_blocks_mp3_decode(m_stream.contentType())) {
+            if (opened && text_names_non_mp3_format(m_stream.contentType())) {
                 Serial.printf("[http_mp3] refusing non-MP3 stream (Content-Type: %s) %s\n",
                               m_stream.contentType(), m_url);
                 m_stream.close();
@@ -81,3 +88,27 @@ private:
     char m_url[net::MAX_URL_LEN]{};
     State m_state{State::NOT_STARTED};
 };
+
+// Picks MP3 vs AAC for `url` and starts playback -- synchronously, on
+// whichever thread calls it (safe for companion_ui's UI thread: this does
+// no network I/O of its own, just a string check, then a non-blocking
+// request into whichever decode backend's own task). `mp3_fallback` is the
+// caller-owned HttpMp3Source fed on the MP3 path.
+//
+// An earlier version of this routing probed Content-Type over a live HTTP
+// connection before dispatching -- opening a *second* HTTPS/TLS connection
+// right before the real decoder opened its own. On real hardware that
+// doubled-up TLS memory pressure at the start of every track and produced
+// an intermittent "SSL - Memory allocation failed" open failure. Routing
+// off the URL text instead (see text_names_non_mp3_format()'s comment)
+// answers the same question with zero extra connections.
+bool route_music_url(const char* url, core::AudioOwner owner, HttpMp3Source* mp3_fallback)
+{
+    if (!url || url[0] == '\0') return false;
+    if (text_names_non_mp3_format(url)) {
+        return bsp_aac_play_url(url, owner);
+    }
+    if (!mp3_fallback) return false;
+    mp3_fallback->reset(url);
+    return bsp_mp3_play_source(mp3_fallback, owner);
+}

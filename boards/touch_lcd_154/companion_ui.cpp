@@ -6,6 +6,7 @@
 
 #include "apps/app_router.h"
 #include "audio.h"
+#include "bsp_aac.h"
 #include "bsp_mp3.h"
 #include "bsp.h"
 #include "companion_canvas.h"
@@ -93,9 +94,18 @@ public:
     bool exitRequested() const { return m_exit_requested; }
 
     void end() {
-        const core::AudioOwner owner = bsp_mp3_owner();
-        if (owner != core::AudioOwner::NONE) {
-            bsp_mp3_stop(owner);
+        // Two decode backends can each hold the shared owner slot now (see
+        // audio_owner.h) -- stopping only bsp_mp3 here left an AAC-backed
+        // Music track running forever after a long-press exit, since
+        // nothing else ever observes the teardown once companion_ui_step()
+        // stops being called (see bsp_interactive_test_step()).
+        const core::AudioOwner mp3_owner = bsp_mp3_owner();
+        if (mp3_owner != core::AudioOwner::NONE) {
+            bsp_mp3_stop(mp3_owner);
+        }
+        const core::AudioOwner aac_owner = bsp_aac_owner();
+        if (aac_owner != core::AudioOwner::NONE) {
+            bsp_aac_stop(aac_owner);
         }
         m_exit_requested = false;
         m_started = false;
@@ -260,6 +270,34 @@ private:
             m_last_music_mp3_state = mp3_state;
         }
 
+        if (bsp_aac_owner() == core::AudioOwner::MUSIC) {
+            // Mirrors the bsp_mp3_owner() block above -- same progress/error
+            // reporting shape, just against the AAC decode backend. Music
+            // owns exactly one of the two backends at a time (the router
+            // picks one based on Content-Type), never both.
+            const AacState aac_state = bsp_aac_state();
+            if (aac_state == AacState::PLAYING) {
+                if (state == core::MusicState::PLAYING) {
+                    const uint32_t rate = bsp_aac_sample_rate();
+                    if (rate > 0) {
+                        const uint16_t current_sec =
+                            static_cast<uint16_t>(bsp_aac_frames_decoded() / rate);
+                        app.onPlaybackProgress(current_sec, 0);
+                    }
+                }
+            } else if (aac_state != m_last_music_aac_state) {
+                if (aac_state == AacState::DONE) {
+                    app.onPlaybackEnded();
+                } else if (aac_state == AacState::ERROR_OPEN ||
+                           aac_state == AacState::ERROR_DECODE ||
+                           aac_state == AacState::ERROR_AUDIO) {
+                    app.onPlaybackError(core::MusicError::STREAM_FAILED);
+                }
+                m_dirty = true;
+            }
+            m_last_music_aac_state = aac_state;
+        }
+
         // selectTrack()/resume both land the app in PLAYING optimistically;
         // any transition into it (a newly chosen track, or PAUSED -> PLAYING
         // from the confirm key) is this device's cue to actually start the
@@ -267,22 +305,30 @@ private:
         // stream -- there is nowhere buffered to resume from -- so this
         // restarts it from the top, the same simplification radio makes for
         // a paused live station.
+        //
+        // Which decoder backend plays it (MP3 or AAC) isn't hardcoded here --
+        // route_music_url() picks based on the resolved URL's text (see
+        // http_mp3_source.h); don't assume Music always means AAC going
+        // forward even though today's JioSaavn results always are.
         if (state == core::MusicState::PLAYING && m_last_music_state != state) {
             const core::MusicTrackItem& track = app.getResult(app.getSelectedIndex());
             char stream_url[net::MAX_URL_LEN]{};
             const bool joined = net::join_backend_url(
                 companion::services::backend_base_url(), track.streamUrl,
                 stream_url, sizeof(stream_url));
-            m_music_source.reset(joined ? stream_url : "");
             if (!joined ||
-                !bsp_mp3_play_source(&m_music_source, core::AudioOwner::MUSIC)) {
+                !route_music_url(stream_url, core::AudioOwner::MUSIC, &m_music_source)) {
                 app.onPlaybackError(core::MusicError::STREAM_FAILED);
                 m_dirty = true;
             }
         }
-        if (state != core::MusicState::PLAYING && m_last_music_state != state &&
-            bsp_mp3_owner() == core::AudioOwner::MUSIC) {
-            bsp_mp3_stop(core::AudioOwner::MUSIC);
+        if (state != core::MusicState::PLAYING && m_last_music_state != state) {
+            if (bsp_mp3_owner() == core::AudioOwner::MUSIC) {
+                bsp_mp3_stop(core::AudioOwner::MUSIC);
+            }
+            if (bsp_aac_owner() == core::AudioOwner::MUSIC) {
+                bsp_aac_stop(core::AudioOwner::MUSIC);
+            }
         }
         m_last_music_state = state;
     }
@@ -385,6 +431,7 @@ private:
     char m_radio_request_preset[32]{};
     core::MusicState m_last_music_state{core::MusicState::IDLE_LISTENING};
     Mp3State m_last_music_mp3_state{Mp3State::IDLE};
+    AacState m_last_music_aac_state{AacState::IDLE};
     HttpMp3Source m_music_source;
     uint32_t m_last_update_ms{0};
     uint32_t m_last_render_ms{0};

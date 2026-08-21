@@ -1,6 +1,11 @@
 # Music AAC-in-MP4 Playback — Phase 1B Implementation Plan
 
-> Status: ready to implement
+> Status: All phases (1-5) complete and hardware-verified. Music
+> AAC-in-MP4 playback works end-to-end through the real UI; Radio (MP3)
+> confirmed unaffected. Two bugs found in continued real-hardware use
+> after Phase 5 — see "Post-Phase-5 findings" below: exit-doesn't-stop is
+> fixed, choppy/stuttering playback is root-caused but **not yet fixed**
+> (candidate for the next phase — a read-ahead buffer for the AAC path).
 >
 > Scope: this is the Phase 1B branch of
 > [AAC_MUSIC_SUPPORT_PLAN.md](AAC_MUSIC_SUPPORT_PLAN.md) — Phase 0 confirmed
@@ -100,7 +105,7 @@ inside, the existing MP3 vendor tree.
   serial-monitor (and, where relevant, audible) check before being reported
   as done.
 
-## Phase 1 — Vendor the two libraries, no wiring yet
+## Phase 1 — Vendor the two libraries, no wiring yet ✅ done (commit `77d6810`)
 
 1. Add `boards/touch_lcd_154/minimp4/minimp4.h` from
    `https://github.com/lieff/minimp4` (pin to a specific commit/tag, record
@@ -117,7 +122,7 @@ inside, the existing MP3 vendor tree.
    calls into them yet). No behavior change, so no hardware flash needed
    for this phase; a clean build log is sufficient to report.
 
-## Phase 2 — MP4 demux proven against the real stream (log-only, no audio yet)
+## Phase 2 — MP4 demux proven against the real stream (log-only, no audio yet) ✅ done (commit `3a18325`)
 
 Goal: prove the box-parsing/frame-extraction plumbing against a real
 JioSaavn stream before touching the audio pipeline at all.
@@ -147,7 +152,77 @@ JioSaavn stream before touching the audio pipeline at all.
    working against real streams, not just "the code compiles and the
    logic looks right."
 
-## Phase 3 — AAC decode task (`bsp_aac.h/.cpp`)
+## Phase 3 — AAC decode task (`bsp_aac.h/.cpp`) ✅ done, hardware-verified
+
+**Phase 3 results (real hardware, both Phase 2 test streams played end-to-end
+via the temporary `bsp_aac_phase3_test_step()` driver, `BSP_AAC_MP4_PHASE3_TEST=1`):**
+
+- Both streams reached `state=done` with **0 bad frames, 0 starves**:
+  stream 1 = 10,888,192 PCM frames (~247s), stream 2 = 11,170,816 PCM frames
+  (~253s), both 44100 Hz / 2ch — consistent with real ~4-minute tracks.
+- **Audible confirmed by the user** listening live on real hardware while
+  stream 1 played — not just "no crash".
+- Decode task stack: created at 16384B; `uxTaskGetStackHighWaterMark()`
+  reported ~10796–10828 free at end of each track, i.e. ~5.5KB actually
+  used. 16384B has comfortable headroom; 12288B would likely also have
+  fit but wasn't tested — don't shrink below what's now verified without
+  re-measuring.
+- **Real bug found and fixed during hardware verification, not caught by
+  build-only testing**: the naive frame-fetch logic treated a frame as
+  either fully inside the 64KB staged buffer or fully past it. In practice
+  the frame whose byte range straddles the STAGING_BYTES boundary — some
+  bytes staged, some not yet read from the network — is the *common* case,
+  not an edge case, since it happens once per stream near the start of
+  `mdat`. The first attempt rejected it as "offset behind stream position"
+  and aborted the whole track (see `Mp4FrameSource::read_frame` in
+  `bsp_aac.cpp` — it now explicitly splits a straddling frame into a
+  staged-buffer memcpy for the leading bytes and a network read for the
+  trailing bytes). Confirmed by re-flashing: after the fix, decode ran
+  cleanly through both full tracks. Anyone touching this function again
+  should keep both halves handled, not just re-add a `<=`/`<` boundary check.
+- `AACSetRawBlockParams` needs `nChans`/`sampRateCore`/`profile` populated
+  from the MP4 track's `SampleDescription.audio` fields, not derived from
+  `object_type_indication` — that field only confirms "MPEG-4 Audio"
+  (`0x40`), not the AAC profile. The actual profile comes from the
+  `AudioSpecificConfig`'s top 5 bits (`dsi[0] >> 3`); this build only
+  handles `audioObjectType == 2` (AAC-LC, matching Phase 2's real-stream
+  finding) and reports+bails on anything else rather than guessing.
+- Resource footprint at this point: RAM 29.7% (up from 27.8% baseline),
+  Flash 24.1% (up from 22.8%), matching expectations for two new vendored
+  libraries plus the decode task.
+- Temporary Phase 3 test driver (`bsp_aac_phase3_test_step()`,
+  `BSP_AAC_MP4_PHASE3_TEST`) is what ran this verification; it supersedes
+  the Phase 2 probe flag in `platformio.ini` (Phase 2's probe code is kept
+  in `bsp_aac.cpp` behind `BSP_AAC_MP4_PHASE2_PROBE`, now off by default,
+  for regression reference). Phase 5 removes or re-gates the Phase 3 test
+  driver once `companion_ui.cpp` wiring (Phase 4) supersedes it.
+
+
+**Phase 2 results (from `phase2_serial.log`, real hardware, 2 independent
+JioSaavn streams) — use these instead of re-deriving from scratch:**
+
+- Both streams: `object=0x40` (MPEG-4 Audio Object Type 0x40 = AAC-LC),
+  `rate=44100`, `channels=2`, `dsi=5` (the `esds` decoder-specific-info /
+  `AudioSpecificConfig` blob is 5 bytes).
+- Observed `AudioSpecificConfig` bytes for both streams: `12 10 56 e5 00`
+  (identical across both — likely a fixed JioSaavn encoder profile, but
+  don't hardcode this; still read it per-stream from `esds`, this is just
+  confirmation of what to expect). `12 10` decodes as AAC-LC / 44100Hz /
+  2ch per the standard `AudioSpecificConfig` bit layout, consistent with
+  the `rate`/`channels` minimp4 already reported separately — the two
+  independent readings agree, which is a good sanity check to reuse in
+  Phase 3 (log both and assert they match).
+- `moov` sizes were 43385B and 44551B — both well inside a 64KB staging
+  buffer; keep 64KB (or larger, PSRAM is cheap) as the Phase 3 buffer size
+  rather than shrinking it.
+- Frame table looked correct: monotonically increasing offsets, all
+  landing inside `mdat`, first-frame sizes ranging 6–1392 bytes depending
+  on stream (stream 2's early frames were unusually small, ~6 bytes —
+  don't assume a "typical" AAC frame size when sizing any per-frame
+  buffer; size it per the table's `size` field, not a fixed guess).
+- PSRAM delta for the whole demux-metadata phase (staging buffer + minimp4's
+  internal sample-table allocation) was ~290–293KB per stream — budget
+  accordingly, this is on top of whatever Phase 3's PCM/decode buffers add.
 
 Structure this as a close mirror of `bsp_mp3.h`/`bsp_mp3.cpp`
 (`boards/touch_lcd_154/bsp_mp3.cpp` is the reference — read it, don't
@@ -183,7 +258,81 @@ guess the shape):
    progress/duration behavior isn't obviously wrong. Confirm Radio
    (MP3 path, unrelated to this change) still works unaffected.
 
-## Phase 4 — Wire into Content-Type routing and `companion_ui.cpp`
+## Phase 4 — Wire into Content-Type routing and `companion_ui.cpp` ✅ done, hardware-verified
+
+**Phase 4 results:**
+
+- **Correctness fix carried over from Phase 3, required before Phase 4 could
+  be safe**: `bsp_aac.cpp` had been written with its own local
+  `core::AudioArbiter` instance, separate from `bsp_mp3.cpp`'s. That
+  directly violates the parent plan's "AudioArbiter... does not change...
+  AAC is a second decode backend behind the same 'who owns the I2S
+  channel' arbitration" constraint — two independent arbiter instances
+  would let Radio (MP3) and Music (AAC) each believe they owned the output
+  simultaneously. Fixed by extracting a single shared arbiter + mutex into
+  new `boards/touch_lcd_154/audio_owner.h/.cpp`; both `bsp_mp3.cpp` and
+  `bsp_aac.cpp` now call `bsp_audio_owner_arbiter()`/`bsp_audio_owner_mutex()`
+  instead of keeping module-local copies. Caught by re-reading the plan's
+  constraints before wiring Phase 4, not by any test — there was no test
+  that would have caught it.
+- **Routing design, v1 (superseded — see the real-hardware bug below)**:
+  Content-Type is only known once the HTTP connection is open, and opening
+  it must not block `companion_ui`'s `step()` (the existing rationale for
+  `HttpMp3Source`'s lazy-open-on-first-read pattern). First attempt added
+  `MusicStreamRouter`: a short-lived background task that opened the URL
+  once purely to read response headers, closed that probe connection, then
+  dispatched to whichever backend reopened its own connection.
+- **Real bug found on hardware, twice, after this phase was first marked
+  done**: user report was "force-exit when I click during playback" — actual
+  serial capture showed a `Guru Meditation` panic, `Stack canary watchpoint
+  triggered (music_router)`, backtrace deep in mbedTLS (`ecdsa_verify` →
+  `sha512_update` → `esp_sha_dma_start`) called from
+  `MusicStreamRouter::run()`'s `HttpStreamClient::open()`. Not related to
+  the click at all — it happened during the router's own probe connection's
+  TLS handshake, which had only a 4096B task stack. Bumped to 8192B
+  (matching `bsp_mp3.cpp`'s decode task, which does the identical HTTPS
+  open already, proven fine at that size) and re-flashed.
+  **Second, deeper bug surfaced by that same re-test**: no crash this time,
+  but a new failure appeared — `SSL - Memory allocation failed` on the
+  *second* connection. Root cause: the router design opens **two** HTTPS/TLS
+  connections back-to-back for every track start (one to probe Content-Type,
+  a second one when the real decoder reopens the URL), and two mbedTLS
+  sessions in quick succession is enough to exhaust heap on this hardware —
+  a stack bump couldn't fix that, it needed a different design.
+- **Routing design, v2 (what's actually in the tree now)**: deleted
+  `MusicStreamRouter` and its background task entirely. Replaced with
+  `route_music_url()` (`http_mp3_source.h`) — a synchronous, zero-network
+  string check against the *resolved URL text itself*, not a live
+  Content-Type header. This works because JioSaavn's resolved URLs embed
+  the real codec/container in plain text even through the backend proxy
+  wrapper (`.../api/music/stream?url=https%3A%2F%2Faac.saavncdn.com%2F...
+  xxx_320.mp4` contains literal `aac` and `mp4`), so the same keyword check
+  `text_names_non_mp3_format()` (renamed from `content_type_blocks_mp3_decode()`,
+  same substring logic, now used against both header text and URL text)
+  answers the routing question without ever opening a probe connection.
+  Net effect: exactly one HTTPS connection per track start, same as before
+  AAC existed — the double-connection failure mode is gone by construction,
+  not papered over. `companion_ui.cpp`'s `update_music()` still polls both
+  `bsp_mp3_owner()` and `bsp_aac_owner()` for `MUSIC` (mirrored
+  progress/error-reporting blocks); the `consume_failure()` async-error
+  path was removed along with the background task since `route_music_url()`
+  now returns its result synchronously.
+- **Hardware verification**: flashed and driven live via the actual local
+  UI (not a standalone test driver) across three rounds — v1 (crashed),
+  v1+stack-fix (SSL alloc failure), v2 (clean) — search → select → play a
+  real Music track: audible, confirmed by the user listening on real
+  hardware, no crash, repeated successfully. Radio (preset select → play):
+  also confirmed still audible, unaffected, across all rounds. (Serial-log
+  capture windows repeatedly didn't line up with the exact moment of live
+  testing — three separate attempts — so the user's direct audible/crash
+  confirmation is what this phase's sign-off rests on, not a captured log
+  line; the one crash that *did* get captured was itself instructive enough
+  to root-cause and fix.)
+- Resource footprint: RAM 29.7%, Flash 24.1% (v2 is slightly *smaller* than
+  v1's 29.9%/24.1% — deleting the router task and its buffers more than paid
+  for `route_music_url()`).
+
+Original plan steps for reference:
 
 1. `http_mp3_source.h`: the existing `content_type_blocks_mp3_decode()`
    blocklist (`aac`, `mp4`, `m4a`, ...) currently exists to keep these
@@ -210,7 +359,39 @@ guess the shape):
    play/stop, confirm Radio unaffected, confirm switching between Radio and
    Music (owner handoff) still behaves per the existing arbitration logic.
 
-## Phase 5 — Cleanup pass
+## Phase 5 — Cleanup pass ✅ done
+
+**Phase 5 results:**
+
+1. Kept both temporary test drivers, gated and off by default (implementer's
+   judgment call, per the plan's explicit allowance): `bsp_aac_phase2_probe_step()`
+   behind `BSP_AAC_MP4_PHASE2_PROBE` and `bsp_aac_phase3_test_step()` behind
+   `BSP_AAC_MP4_PHASE3_TEST`, neither defined in `platformio.ini` any more (Phase
+   4's real UI-driven path is what runs in the normal build now). Reason to
+   keep rather than delete: both were what actually caught real bugs on real
+   hardware during this implementation (Phase 2 caught nothing wrong, but
+   Phase 3's driver is what surfaced the straddling-frame bug) — if a future
+   JioSaavn stream or backend change breaks AAC playback again, re-enabling
+   `BSP_AAC_MP4_PHASE3_TEST` gives a UI-independent way to isolate "is it the
+   decode task or the companion_ui wiring" without re-writing a driver from
+   scratch.
+2. `bsp_caps.h` version/maturity left unchanged (still 0.23.0 / "draft").
+   Checked precedent: the original MP3 vendoring (commits `c815c50`,
+   `9b84f4a`) — a comparable feature addition — did not bump this file
+   either; no established convention exists to bump it for a decoder
+   addition, so none was invented here.
+3. Full clean build (`pio run -e touch_lcd_154 -t clean` then `pio run -e
+   touch_lcd_154`): **RAM 29.9% (97,936 / 327,680 bytes), Flash 24.1%
+   (1,581,509 / 6,553,600 bytes)** — vs. the pre-change baseline quoted in
+   this plan's Constraints section (RAM 27.8%, Flash 22.8%, PSRAM ~1MB/8MB).
+   Static RAM/Flash growth from the two vendored libraries + decode task +
+   router is +2.1pp RAM, +1.3pp Flash. PSRAM is not a static cost here: the
+   64KB staging buffer + minimp4's sample-table allocation are per-track and
+   freed at track end (Phase 3's measurement: ~290-293KB delta while a track
+   is actively playing, back to baseline once it ends) — there is no
+   permanently-resident PSRAM allocation added by this feature.
+
+Original plan steps for reference:
 
 1. Remove any temporary/standalone test driver code left over from Phase 2
    once Phase 3/4 supersede it (or gate it behind a clearly-named debug
@@ -224,6 +405,51 @@ guess the shape):
    (RAM/Flash/PSRAM %) reported alongside the pre-change baseline numbers
    quoted in the parent plans, so the actual footprint of this feature is
    visible, not assumed.
+
+## Post-Phase-5 findings from continued real-hardware use
+
+Found during ordinary use after all 5 phases were marked done — neither
+was caught by the phase-by-phase hardware verification above, because
+that verification never long-press-exited mid-track or listened critically
+for glitches, it only checked "does it play, is it audible."
+
+1. **Exit during Music playback didn't stop it — found and fixed.**
+   `companion_ui.cpp`'s `end()` (called on long-press exit, see
+   `bsp_interactive_test_step()` in `interactive_test.cpp`) only ever
+   checked `bsp_mp3_owner()`/`bsp_mp3_stop()`. That was correct before AAC
+   existed (MP3 was the only backend); Phase 4 added the AAC backend and
+   updated `update_music()`'s own stop logic to check both owners, but
+   missed this *other* stop path. Since `companion_ui_step()` (and with it
+   `update_music()`'s normal PLAYING→PAUSED teardown logic) stops being
+   called entirely once the exit tears the companion UI down, an
+   AAC-backed Music track had no remaining code path that would ever stop
+   it — it played until the track ended on its own. Fixed by checking
+   `bsp_aac_owner()`/`bsp_aac_stop()` in `end()` too. **Confirmed fixed on
+   hardware**: exiting mid-track now stops audio immediately.
+2. **Choppy/segmented ("一段一段的") playback — root-caused, not yet fixed.**
+   Likely cause: `bsp_aac.cpp`'s `Mp4FrameSource::read_frame()` fetches
+   *exactly* one AAC frame's worth of bytes (as little as 6 bytes, per
+   Phase 2's real measurement) directly from the network for every single
+   frame, with **no read-ahead buffer**. Contrast with `bsp_mp3.cpp`,
+   which keeps a 4096-byte ring buffer refilled in bulk whenever it drops
+   below 2048 bytes — a few hundred milliseconds of encoded audio staying
+   buffered ahead of the decoder, which absorbs normal WiFi/HTTP latency
+   jitter without an audible gap. The AAC path has no equivalent cushion:
+   one AAC frame is ~23ms of audio (1024 samples @ 44100Hz), so *any*
+   single network read that takes longer than ~23ms — routine over
+   WiFi/TLS, especially for a backend-proxied CDN fetch — stalls the I2S
+   output directly, which is exactly what "a chunk of audio, then a gap"
+   sounds like. Likely made worse by doing one HTTP-layer `read()` call
+   per frame instead of a few bulk reads (more TLS/HTTP-record overhead
+   relative to payload for the smallest frames).
+   **Not fixed in this pass** — the user asked to commit current state and
+   document this for next-phase planning rather than extend this session
+   further. Candidate fix for a future phase: give `Mp4FrameSource` a
+   PSRAM ring buffer (same shape as `bsp_mp3.cpp`'s `s_input`, sized for
+   maybe 1-2 seconds of encoded AAC, i.e. tens of KB — PSRAM is cheap) that
+   a producer step fills several frames ahead of what the decoder is
+   currently consuming, instead of the current one-frame-at-a-time
+   synchronous fetch.
 
 ## Acceptance criteria (all phases)
 

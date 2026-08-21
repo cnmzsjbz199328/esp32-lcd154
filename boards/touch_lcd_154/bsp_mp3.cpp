@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "audio.h"
+#include "audio_owner.h"
 #include "libhelix/mp3dec.h"
 #include "sdcard.h"
 
@@ -19,8 +20,10 @@ constexpr uint32_t STARVE_LIMIT = 500;
 
 HMP3Decoder s_decoder = nullptr;
 TaskHandle_t s_task = nullptr;
-SemaphoreHandle_t s_control_mutex = nullptr;
-core::AudioArbiter s_arbiter;
+// Shared across every decode backend -- see audio_owner.h. Do not add a
+// module-local AudioArbiter/mutex here; that would let bsp_mp3 and bsp_aac
+// each believe they independently own the I2S output.
+core::AudioArbiter& s_arbiter = bsp_audio_owner_arbiter();
 
 std::atomic<Mp3State> s_state{Mp3State::IDLE};
 std::atomic<core::AudioOwner> s_owner{core::AudioOwner::NONE};
@@ -100,14 +103,14 @@ void reset_diagnostics()
 void release_owner_if_current(uint32_t sequence, core::AudioOwner owner)
 {
     if (s_play_seq.load(std::memory_order_acquire) != sequence) return;
-    if (!s_control_mutex || xSemaphoreTake(s_control_mutex, portMAX_DELAY) != pdTRUE) return;
+    if (!bsp_audio_owner_mutex() || xSemaphoreTake(bsp_audio_owner_mutex(), portMAX_DELAY) != pdTRUE) return;
     if (s_play_seq.load(std::memory_order_acquire) == sequence &&
         s_arbiter.holds(owner)) {
         const core::AudioOwner resume = s_arbiter.release(owner);
         s_owner.store(core::AudioOwner::NONE, std::memory_order_release);
         s_resume_owner.store(resume, std::memory_order_release);
     }
-    xSemaphoreGive(s_control_mutex);
+    xSemaphoreGive(bsp_audio_owner_mutex());
 }
 
 Mp3State decode(Mp3Source* source)
@@ -262,8 +265,8 @@ void task_entry(void*)
         char path[sizeof(s_requested_path)]{};
         Mp3Source* source = nullptr;
         core::AudioOwner owner = core::AudioOwner::NONE;
-        if (!s_control_mutex ||
-            xSemaphoreTake(s_control_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        if (!bsp_audio_owner_mutex() ||
+            xSemaphoreTake(bsp_audio_owner_mutex(), pdMS_TO_TICKS(100)) != pdTRUE) {
             Serial.println("[mp3] request mutex timeout");
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
@@ -272,7 +275,7 @@ void task_entry(void*)
         source = s_requested_source;
         owner = s_requested_owner;
         s_stop_requested.store(false, std::memory_order_release);
-        xSemaphoreGive(s_control_mutex);
+        xSemaphoreGive(bsp_audio_owner_mutex());
 
         Mp3State result = Mp3State::IDLE;
         if (s_cancel_seq.load(std::memory_order_acquire) == requested) {
@@ -302,12 +305,12 @@ bool request_play(const char* path, Mp3Source* source, core::AudioOwner owner)
     }
     const size_t path_length = path ? strlen(path) : 0;
     if (path && path_length + 1 > sizeof(s_requested_path)) return false;
-    if (!s_control_mutex ||
-        xSemaphoreTake(s_control_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+    if (!bsp_audio_owner_mutex() ||
+        xSemaphoreTake(bsp_audio_owner_mutex(), pdMS_TO_TICKS(100)) != pdTRUE) {
         return false;
     }
     if (!s_arbiter.acquire(owner)) {
-        xSemaphoreGive(s_control_mutex);
+        xSemaphoreGive(bsp_audio_owner_mutex());
         Serial.printf("[mp3] owner %u rejected; current owner=%u\n",
                       static_cast<unsigned>(owner),
                       static_cast<unsigned>(s_owner.load()));
@@ -326,7 +329,7 @@ bool request_play(const char* path, Mp3Source* source, core::AudioOwner owner)
     }
     s_state.store(Mp3State::STARTING, std::memory_order_release);
     s_play_seq.fetch_add(1, std::memory_order_acq_rel);
-    xSemaphoreGive(s_control_mutex);
+    xSemaphoreGive(bsp_audio_owner_mutex());
     return true;
 }
 
@@ -335,12 +338,9 @@ bool request_play(const char* path, Mp3Source* source, core::AudioOwner owner)
 bool bsp_mp3_start(void)
 {
     if (s_task) return true;
-    if (!s_control_mutex) {
-        s_control_mutex = xSemaphoreCreateMutex();
-        if (!s_control_mutex) {
-            Serial.println("[mp3] control mutex creation failed");
-            return false;
-        }
+    if (!bsp_audio_owner_mutex()) {
+        Serial.println("[mp3] shared audio-owner mutex unavailable");
+        return false;
     }
     s_decoder = MP3InitDecoder();
     if (!s_decoder) {
@@ -371,12 +371,12 @@ bool bsp_mp3_play_source(Mp3Source* source, core::AudioOwner owner)
 
 bool bsp_mp3_stop(core::AudioOwner owner)
 {
-    if (!s_control_mutex ||
-        xSemaphoreTake(s_control_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+    if (!bsp_audio_owner_mutex() ||
+        xSemaphoreTake(bsp_audio_owner_mutex(), pdMS_TO_TICKS(100)) != pdTRUE) {
         return false;
     }
     if (!s_arbiter.holds(owner)) {
-        xSemaphoreGive(s_control_mutex);
+        xSemaphoreGive(bsp_audio_owner_mutex());
         return false;
     }
     s_stop_requested.store(true, std::memory_order_release);
@@ -389,7 +389,7 @@ bool bsp_mp3_stop(core::AudioOwner owner)
         s_resume_owner.store(resume, std::memory_order_release);
         s_state.store(Mp3State::IDLE, std::memory_order_release);
     }
-    xSemaphoreGive(s_control_mutex);
+    xSemaphoreGive(bsp_audio_owner_mutex());
     return true;
 }
 

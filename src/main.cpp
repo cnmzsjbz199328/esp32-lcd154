@@ -36,6 +36,7 @@ uint32_t bsp_battery_mv(void);
 int bsp_battery_level(void);
 bool bsp_charge_raw(void);
 void bsp_aac_phase2_probe_step(void);
+void bsp_aac_phase3_test_step(void);
 #if BSP_DEMO_BENCH
 void bsp_bench_poll(void);
 void bsp_bench_banner(void);
@@ -255,6 +256,9 @@ void loop()
 #endif
 #if defined(BSP_AAC_MP4_PHASE2_PROBE) && BSP_AAC_MP4_PHASE2_PROBE
     bsp_aac_phase2_probe_step();
+#endif
+#if defined(BSP_AAC_MP4_PHASE3_TEST) && BSP_AAC_MP4_PHASE3_TEST
+    bsp_aac_phase3_test_step();
 #endif
     esp_task_wdt_reset();  // Feed the watchdog
 
