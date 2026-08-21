@@ -6,6 +6,7 @@
 
 #include "apps/app_router.h"
 #include "audio.h"
+#include "bsp_mp3.h"
 #include "bsp.h"
 #include "companion_canvas.h"
 #include "core/input_mapping.h"
@@ -14,6 +15,7 @@
 #include "home_status.h"
 #include "services/diag_service.h"
 #include "services/music_service.h"
+#include "services/radio_task.h"
 
 namespace {
 
@@ -27,9 +29,16 @@ public:
             load_reminders_once();
             m_diag.begin();
             m_music.begin();
+            m_radio.begin();
+            if (!bsp_mp3_start()) {
+                Serial.println("[companion/mp3] decoder worker unavailable");
+            }
             m_started = true;
         }
         m_router.switchApp(app);
+        m_last_radio_state = core::RadioPlaybackState::STOPPED;
+        m_radio_request_seq = 0;
+        m_radio_request_preset[0] = '\0';
         m_last_update_ms = millis();
         m_last_render_ms = 0;
         m_exit_requested = false;
@@ -48,6 +57,7 @@ public:
 
         m_router.setLinkState(home_status_link_state(), home_status_signal_bars());
         m_router.onUpdate(delta);
+        update_radio();
         reject_unsupported_music_playback();
         update_music();
         update_diagnostics(WiFi.status() == WL_CONNECTED);
@@ -117,6 +127,49 @@ public:
     }
 
 private:
+    void update_radio() {
+        auto& manager = m_router.getRadioApp().getRadioManagerMutable();
+        const bool active = m_router.getActiveAppID() == apps::AppID::RADIO;
+
+        companion::services::RadioResolveResult result{};
+        while (m_radio.consume(result)) {
+            if (!active || result.request_seq != m_radio_request_seq ||
+                strcmp(result.preset_id, manager.getActivePreset().id) != 0 ||
+                manager.getPlaybackState() != core::RadioPlaybackState::CONNECTING) {
+                continue;
+            }
+            if (result.error == core::RadioError::NONE) {
+                // Phase A proves the asynchronous resolve path. Phase C replaces
+                // this handoff with decoder-first-audio readiness.
+                manager.onStreamReady();
+            } else {
+                manager.onStreamError(result.error);
+            }
+            m_dirty = true;
+        }
+
+        if (!active) {
+            m_last_radio_state = manager.getPlaybackState();
+            return;
+        }
+        if (manager.shouldRetry()) manager.beginConnect();
+
+        const core::RadioPlaybackState state = manager.getPlaybackState();
+        const char* active_preset_id = manager.getActivePreset().id;
+        if (state == core::RadioPlaybackState::CONNECTING &&
+            (m_last_radio_state != core::RadioPlaybackState::CONNECTING ||
+             strcmp(active_preset_id, m_radio_request_preset) != 0)) {
+            m_radio_request_seq = m_radio.requestResolve(active_preset_id);
+            strncpy(m_radio_request_preset, active_preset_id, sizeof(m_radio_request_preset) - 1);
+            m_radio_request_preset[sizeof(m_radio_request_preset) - 1] = '\0';
+            if (m_radio_request_seq == 0) {
+                manager.onStreamError(core::RadioError::CONNECT_FAILED);
+                m_dirty = true;
+            }
+        }
+        m_last_radio_state = manager.getPlaybackState();
+    }
+
     void update_music() {
         core::MusicTrackItem items[core::MUSIC_MAX_RESULTS]{};
         size_t count = 0;
@@ -230,6 +283,10 @@ private:
     TouchLcdCompanionCanvas m_canvas;
     companion::services::DiagService m_diag;
     companion::services::MusicService m_music;
+    companion::services::RadioTask m_radio;
+    core::RadioPlaybackState m_last_radio_state{core::RadioPlaybackState::STOPPED};
+    uint32_t m_radio_request_seq{0};
+    char m_radio_request_preset[32]{};
     uint32_t m_last_update_ms{0};
     uint32_t m_last_render_ms{0};
     bool m_started{false};

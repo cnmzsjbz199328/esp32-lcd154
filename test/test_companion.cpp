@@ -9,10 +9,12 @@
 #include "audio/spectrum_analyzer.h"
 #include "audio/stream_buffer.h"
 #include "core/input_mapping.h"
+#include "core/audio_arbiter.h"
 #include "core/reminder.h"
 #include "core/time_manager.h"
 #include "ecosystem_protocol.h"
 #include "net/json_scan.h"
+#include "net/http_stream.h"
 #include "render/gfx_canvas.h"
 #include "services/http_json.h"
 
@@ -186,6 +188,22 @@ void test_audio_buffer_and_analyzer_are_bounded() {
     }
 }
 
+void test_audio_arbiter_rejects_lower_priority_and_reports_tts_resume() {
+    core::AudioArbiter arbiter;
+    TEST_ASSERT_TRUE(arbiter.acquire(core::AudioOwner::RADIO));
+    TEST_ASSERT_FALSE(arbiter.acquire(core::AudioOwner::MUSIC));
+    TEST_ASSERT_TRUE(arbiter.holds(core::AudioOwner::RADIO));
+    TEST_ASSERT_TRUE(arbiter.acquire(core::AudioOwner::VOICE_TTS));
+    TEST_ASSERT_TRUE(arbiter.holds(core::AudioOwner::VOICE_TTS));
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(core::AudioOwner::RADIO),
+        static_cast<int>(arbiter.release(core::AudioOwner::VOICE_TTS)));
+    TEST_ASSERT_TRUE(arbiter.acquire(core::AudioOwner::RADIO));
+    TEST_ASSERT_EQUAL_INT(
+        static_cast<int>(core::AudioOwner::NONE),
+        static_cast<int>(arbiter.release(core::AudioOwner::RADIO)));
+}
+
 void test_companion_key_mapping_matches_touch_intents() {
     TEST_ASSERT_EQUAL_INT(static_cast<int>(core::IntentType::SWIPE_DOWN),
                           static_cast<int>(core::intent_type_for_companion_key("down")));
@@ -293,6 +311,26 @@ void test_music_json_array_scanner_keeps_fields_in_their_track() {
     TEST_ASSERT_FALSE(net::find_json_array_element(json, "tracks", 2, begin, end));
 }
 
+void test_radio_resolve_parser_joins_relative_urls_and_rejects_overflow() {
+    net::ResolveResult result{};
+    TEST_ASSERT_TRUE(net::parse_resolve_response(
+        "{\"success\":true,\"url\":\"/api/radio/stream?id=bbc\","
+        "\"proxied\":true,\"live\":true}",
+        "https://worker.example", result));
+    TEST_ASSERT_EQUAL_STRING(
+        "https://worker.example/api/radio/stream?id=bbc", result.url);
+    TEST_ASSERT_TRUE(result.proxied);
+    TEST_ASSERT_TRUE(result.live);
+
+    char oversized[net::MAX_URL_LEN + 32]{};
+    std::memset(oversized, 'x', sizeof(oversized) - 1);
+    char json[net::MAX_URL_LEN + 64]{};
+    std::snprintf(json, sizeof(json),
+                  "{\"success\":true,\"url\":\"/%s\"}", oversized);
+    TEST_ASSERT_FALSE(net::parse_resolve_response(
+        json, "https://worker.example", result));
+}
+
 } // namespace
 
 void setUp() {}
@@ -305,6 +343,7 @@ int main(int, char**) {
     RUN_TEST(test_all_phase_one_apps_render_on_240_panel);
     RUN_TEST(test_weather_parser_accepts_worker_nested_payload);
     RUN_TEST(test_audio_buffer_and_analyzer_are_bounded);
+    RUN_TEST(test_audio_arbiter_rejects_lower_priority_and_reports_tts_resume);
     RUN_TEST(test_companion_key_mapping_matches_touch_intents);
     RUN_TEST(test_reminder_touch_and_key_actions_are_equivalent);
     RUN_TEST(test_reminder_round_trip_is_reboot_safe);
@@ -312,6 +351,7 @@ int main(int, char**) {
     RUN_TEST(test_companion_ble_state_fixture_stays_within_256_bytes);
     RUN_TEST(test_unverified_diag_is_not_reported_as_pass);
     RUN_TEST(test_music_json_array_scanner_keeps_fields_in_their_track);
+    RUN_TEST(test_radio_resolve_parser_joins_relative_urls_and_rejects_overflow);
     RUN_TEST(test_track_is_fixed_and_wraps_distances);
     RUN_TEST(test_game_counts_laps_and_freezes_after_finish);
     RUN_TEST(test_game_offroad_penalty_and_collision_cooldown_are_bounded);

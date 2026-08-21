@@ -1,5 +1,72 @@
 # [Unreleased] - 2026-08-20
 
+## Radio / Music playback plan — Phase A
+
+Added the asynchronous Radio resolve path under `companion_services` and wired
+Radio page lifecycle transitions to bounded request/result handoff. Relative
+Worker stream paths are joined to the centralized backend base; oversized URLs
+are rejected. This phase intentionally stops at URL resolution and produces no
+audio; MP3 decoding remains Phase B/C work.
+
+### Verification
+
+- `pio test -e native`: PASS, 51/51 tests, including relative resolve URL join
+  and overflow rejection.
+- Clean `pio run -e touch_lcd_154`: PASS; 80,440 B RAM and 1,435,413 B flash.
+- Upload to COM10: PASS with esptool hash verification. Boot self-test reported
+  `10 PASS / 4 WARN / 0 FAIL`.
+- BLE `input.key` navigation entered Radio and resolved `bbc_world_live` to its
+  direct stream URL. A same-session preset change resolved
+  `bbc_global_podcast` to the backend proxy URL.
+- A temporary BLE Wi-Fi clear produced
+  `resolve bbc_world_live aborted: WiFi status=255`; the original ignored local
+  credentials were restored without logging the password, and bounded retry
+  subsequently resolved the station again.
+- The first hardware run exposed a stack-canary panic in the 6144-byte Radio
+  task. Matching the existing Music task's 8192-byte stack removed the panic in
+  the repeated connected, preset-change, disconnect, and reconnect runs.
+
+### Observed existing issue
+
+Clearing Wi-Fi makes the existing status path repeatedly query absent NVS Wi-Fi
+keys and emit `NOT_FOUND` logs. Phase A did not change that path; it is recorded
+here rather than folded into the Radio diff.
+
+## Radio / Music playback plan — Phase B
+
+Vendored the complete 25-file Helix fixed-point MP3 decoder tree under
+`boards/touch_lcd_154/libhelix/`, including the original `LICENSE.txt`, RPSL,
+RCSL, and per-source license headers. Every destination file matched the
+reference project by SHA-256 after copying.
+
+Added the board-local asynchronous `bsp_mp3` worker, interleaved-stereo I2S
+write support, bounded file/source input buffers, decoder diagnostics, sample
+rate restore, and runtime `AudioArbiter` ownership. Lower-priority playback is
+rejected immediately; stop, replacement, error, and normal-completion paths
+close the file/amplifier and release ownership. The decoder worker is started
+lazily when Companion Apps is first entered. Radio/Music do not feed it until
+Phase C/D.
+
+### Verification
+
+- `pio test -e native`: PASS, 52/52 tests, including AudioArbiter priority and
+  TTS resume-owner behavior.
+- Clean `pio run -e touch_lcd_154`: PASS; final firmware uses 89,360 B RAM and
+  1,491,537 B flash.
+- Final firmware upload to COM10: PASS with esptool hash verification; boot
+  self-test remained `10 PASS / 4 WARN / 0 FAIL`, and entering Radio still
+  resolved `bbc_world_live` without a decoder-task panic.
+- A temporary diagnostic build wrote a generated MP3 fixture to the inserted
+  SD card, stopped the first playback at 10,368 PCM frames, then replayed it to
+  completion at 46,080 PCM frames. Both runs decoded 44.1 kHz mono with zero
+  bad frames and zero source starves, switched I2S/ES8311 from 16 kHz to
+  44.1 kHz, restored 16 kHz, and ended with owner `NONE`. The temporary file,
+  embedded fixture, diagnostic branch, and diagnostic build flag were removed
+  before the final clean build.
+- Playback audibility was not independently confirmed during this automated
+  run; the evidence above verifies decode, I2S writes, state, clocks, and
+  cleanup rather than a human listening judgment.
+
 ## Racer port implementation
 
 Implemented the Racer application as a Home-level page with a fixed-size

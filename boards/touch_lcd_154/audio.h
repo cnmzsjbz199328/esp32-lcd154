@@ -18,6 +18,9 @@ void   bsp_audio_deinit(void);
 void   bsp_audio_set_volume(int volume);
 void   bsp_audio_amp(bool on);
 size_t bsp_audio_write_mono(const int16_t* samples, size_t count);
+/* Blocking interleaved-stereo write for worker tasks. `frame_count` counts
+ * L/R frame pairs, not individual int16_t samples. */
+size_t bsp_audio_write_stereo(const int16_t* interleaved, size_t frame_count);
 /* Bounded, zero-wait write for realtime producers. It accepts at most 128
  * mono samples and returns the number actually copied into I2S DMA. */
 size_t bsp_audio_try_write_mono(const int16_t* samples, size_t count);

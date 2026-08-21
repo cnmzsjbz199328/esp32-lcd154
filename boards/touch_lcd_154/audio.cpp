@@ -228,6 +228,19 @@ size_t bsp_audio_write_mono(const int16_t* samples, size_t count)
     return done;
 }
 
+size_t bsp_audio_write_stereo(const int16_t* interleaved, size_t frame_count)
+{
+    if (!s_ready || !interleaved || frame_count == 0) return 0;
+
+    size_t written_bytes = 0;
+    const size_t requested_bytes = frame_count * 2 * sizeof(int16_t);
+    if (i2s_write(I2S_PORT, interleaved, requested_bytes, &written_bytes,
+                  portMAX_DELAY) != ESP_OK) {
+        return 0;
+    }
+    return written_bytes / (2 * sizeof(int16_t));
+}
+
 size_t bsp_audio_try_write_mono(const int16_t* samples, size_t count)
 {
     if (!s_ready || !samples || count == 0) return 0;
