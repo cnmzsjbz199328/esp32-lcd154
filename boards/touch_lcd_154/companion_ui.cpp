@@ -91,6 +91,10 @@ public:
     bool exitRequested() const { return m_exit_requested; }
 
     void end() {
+        const core::AudioOwner owner = bsp_mp3_owner();
+        if (owner != core::AudioOwner::NONE) {
+            bsp_mp3_stop(owner);
+        }
         m_exit_requested = false;
         m_started = false;
     }
