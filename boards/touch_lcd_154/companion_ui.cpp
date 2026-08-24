@@ -159,9 +159,12 @@ private:
             if (result.error != core::RadioError::NONE) {
                 manager.onStreamError(result.error);
             } else {
-                m_radio_source.reset(result.stream_url);
-                if (!bsp_mp3_play_source(&m_radio_source, core::AudioOwner::RADIO)) {
+                const uint8_t next_idx = m_radio_source_idx ^ 1;
+                m_radio_sources[next_idx].reset(result.stream_url);
+                if (!bsp_mp3_play_source(&m_radio_sources[next_idx], core::AudioOwner::RADIO)) {
                     manager.onStreamError(core::RadioError::CONNECT_FAILED);
+                } else {
+                    m_radio_source_idx = next_idx;
                 }
             }
             m_dirty = true;
@@ -212,6 +215,18 @@ private:
         if (state == core::RadioPlaybackState::CONNECTING &&
             (m_last_radio_state != core::RadioPlaybackState::CONNECTING ||
              strcmp(active_preset_id, m_radio_request_preset) != 0)) {
+            // Cut the previous station immediately rather than letting it
+            // keep streaming through the whole resolve+reconnect window --
+            // its TLS session staying open while the resolve request opens
+            // its own TLS connection to the same (HTTPS) backend, and then
+            // the new stream opens a third, is what crashed real hardware
+            // from stacked TLS memory pressure (Phase 7 follow-up #2,
+            // AAC_MP4_PHASE1B_IMPLEMENTATION_PLAN.md). decode()'s new
+            // source->close() call (bsp_mp3.cpp) makes this stop actually
+            // drop the socket within a frame or two, not just flag it.
+            if (bsp_mp3_owner() == core::AudioOwner::RADIO) {
+                bsp_mp3_stop(core::AudioOwner::RADIO);
+            }
             m_radio_request_seq = m_radio.requestResolve(active_preset_id);
             strncpy(m_radio_request_preset, active_preset_id, sizeof(m_radio_request_preset) - 1);
             m_radio_request_preset[sizeof(m_radio_request_preset) - 1] = '\0';
@@ -316,10 +331,13 @@ private:
             const bool joined = net::join_backend_url(
                 companion::services::backend_base_url(), track.streamUrl,
                 stream_url, sizeof(stream_url));
+            const uint8_t next_idx = m_music_source_idx ^ 1;
             if (!joined ||
-                !route_music_url(stream_url, core::AudioOwner::MUSIC, &m_music_source)) {
+                !route_music_url(stream_url, core::AudioOwner::MUSIC, &m_music_sources[next_idx])) {
                 app.onPlaybackError(core::MusicError::STREAM_FAILED);
                 m_dirty = true;
+            } else {
+                m_music_source_idx = next_idx;
             }
         }
         if (state != core::MusicState::PLAYING && m_last_music_state != state) {
@@ -426,13 +444,28 @@ private:
     companion::services::RadioTask m_radio;
     core::RadioPlaybackState m_last_radio_state{core::RadioPlaybackState::STOPPED};
     Mp3State m_last_radio_mp3_state{Mp3State::IDLE};
-    HttpMp3Source m_radio_source;
+    // Two instances, alternated per switch, not one reused in place: a
+    // station/track switch keeps the previous owner (RADIO/MUSIC never
+    // releases the arbiter between same-owner switches), so the decode+feed
+    // tasks may still be mid-read() on the *previous* HttpMp3Source when the
+    // UI task wants to start the next one. bsp_mp3.h documents that a Mp3Source
+    // "must remain alive until playback reaches a terminal state" -- mutating
+    // the same live object from the UI task while it does violates that and
+    // raced net::HttpStreamClient teardown against an in-flight read, causing
+    // a real-hardware reset when switching Radio stations back-to-back.
+    // Targeting the *other* slot each time means only a slot the decode task
+    // has already been told (via the previous switch's request) to stop
+    // using ever gets reset(), which by the time of the *next* switch has had
+    // an entire user-input round trip to actually finish tearing down.
+    HttpMp3Source m_radio_sources[2];
+    uint8_t m_radio_source_idx{0};
     uint32_t m_radio_request_seq{0};
     char m_radio_request_preset[32]{};
     core::MusicState m_last_music_state{core::MusicState::IDLE_LISTENING};
     Mp3State m_last_music_mp3_state{Mp3State::IDLE};
     AacState m_last_music_aac_state{AacState::IDLE};
-    HttpMp3Source m_music_source;
+    HttpMp3Source m_music_sources[2];  // see m_radio_sources comment above
+    uint8_t m_music_source_idx{0};
     uint32_t m_last_update_ms{0};
     uint32_t m_last_render_ms{0};
     bool m_started{false};

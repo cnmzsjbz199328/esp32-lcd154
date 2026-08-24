@@ -458,7 +458,7 @@ void release_owner_if_current(uint32_t sequence, core::AudioOwner owner)
     xSemaphoreGive(bsp_audio_owner_mutex());
 }
 
-AacState decode(const char *url)
+AacState decode(const char *url, core::AudioOwner owner)
 {
     reset_diagnostics();
     if (!url || !bsp_audio_ready()) {
@@ -560,7 +560,12 @@ AacState decode(const char *url)
 
     uint32_t consecutive_bad = 0;
     for (unsigned i = 0; i < track.sample_count; ++i) {
-        if (s_stop_requested.load(std::memory_order_acquire)) break;
+        // Break not just on an explicit stop request but also the moment we
+        // lose arbiter ownership (e.g. Radio preempting mid-track) -- see
+        // Phase 7 in AAC_MP4_PHASE1B_IMPLEMENTATION_PLAN.md. holds() reads
+        // the arbiter's atomic state without the owner mutex, safe for this
+        // per-frame hot path.
+        if (s_stop_requested.load(std::memory_order_acquire) || !s_arbiter.holds(owner)) break;
 
         unsigned frame_bytes = 0;
         unsigned timestamp = 0;
@@ -625,12 +630,25 @@ AacState decode(const char *url)
         vTaskDelay(pdMS_TO_TICKS(1));
     }
 
+    // Phase 7: if we've been preempted (arbiter no longer holds `owner`),
+    // the new owner may already be configuring the I2S hardware for itself
+    // -- restoring the amp/sample-rate here would race and stomp on that.
+    // Only touch hardware state if still the current owner.
+    bool still_owns = false;
+    if (bsp_audio_owner_mutex() &&
+        xSemaphoreTake(bsp_audio_owner_mutex(), portMAX_DELAY) == pdTRUE) {
+        still_owns = s_arbiter.holds(owner);
+        xSemaphoreGive(bsp_audio_owner_mutex());
+    }
+
     if (amplifier_on) {
         memset(s_pcm, 0, 512 * sizeof(int16_t));
         bsp_audio_write_mono(s_pcm, 512);
-        bsp_audio_amp(false);
+        if (still_owns) {
+            bsp_audio_amp(false);
+        }
     }
-    if (previous_rate > 0 && bsp_audio_sample_rate() != previous_rate &&
+    if (still_owns && previous_rate > 0 && bsp_audio_sample_rate() != previous_rate &&
         !bsp_audio_set_sample_rate(previous_rate)) {
         Serial.printf("[aac] failed to restore %u Hz audio clock\n",
                       static_cast<unsigned>(previous_rate));
@@ -679,7 +697,7 @@ void task_entry(void *)
         if (s_cancel_seq.load(std::memory_order_acquire) == requested) {
             result = AacState::IDLE;
         } else if (url[0] != '\0') {
-            result = decode(url);
+            result = decode(url, owner);
         } else {
             result = AacState::ERROR_OPEN;
         }

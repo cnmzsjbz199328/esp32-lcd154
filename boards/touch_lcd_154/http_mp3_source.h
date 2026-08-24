@@ -81,6 +81,18 @@ public:
     bool more() override { return m_state == State::NOT_STARTED || m_state == State::OPEN; }
     bool failed() const override { return m_state == State::FAILED; }
 
+    // Called by bsp_mp3.cpp's decode() the moment it's done reading this
+    // source (see Mp3Source::close()'s doc comment) -- drops the connection
+    // immediately instead of leaving it open until reset() reuses this
+    // object, which let a stopped station's TLS session sit open next to a
+    // freshly-resolving one and crashed real hardware from stacked TLS
+    // memory pressure.
+    void close() override
+    {
+        m_stream.close();
+        m_state = State::NOT_STARTED;
+    }
+
 private:
     enum class State { NOT_STARTED, OPEN, ENDED, FAILED };
 

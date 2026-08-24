@@ -2,11 +2,22 @@
 
 > Status: Phases 1-5 complete and hardware-verified (commits `77d6810`,
 > `3a18325`, `5ab0f25`). Music AAC-in-MP4 playback works end-to-end through
-> the real UI; Radio (MP3) confirmed unaffected. **Phase 6 (below) is the
-> active plan** — three real-hardware issues found in continued use after
-> Phase 5: choppy/stuttering playback, exit-during-playback sometimes not
-> stopping audio promptly, and background noise/crackling. Not yet
-> implemented.
+> the real UI; Radio (MP3) confirmed unaffected.
+>
+> **Phase 6 steps 1 and 3 done and hardware-verified** (commit `db6b8e0`):
+> AAC read-ahead ring buffer + splitting network reads onto a separate
+> feeder task from decode/I2S-write, for both `bsp_aac.cpp` and
+> `bsp_mp3.cpp`. Confirmed on hardware: choppy/segmented Music playback is
+> gone, and exit-during-playback stayed fast (step 2's extra cancellation
+> check was confirmed moot per the plan's own conditional and skipped).
+> Steps 4-6 (DMA buffer size, APLL, ES8311 slave-mode) remain open — Radio
+> still has audible background noise. **Phase 7 (below) is implemented and
+> builds clean, not yet hardware-verified**: a real-hardware crash found
+> while testing Phase 6 — Radio started right after exiting Music sometimes
+> plays no audio and later hangs/resets — traced to a cross-backend race in
+> the audio arbiter's priority preemption, not something Phase 6's steps
+> cover. Needs the repeated-trial hardware verification described in
+> Phase 7's own Verification section before it can be called done.
 >
 > Scope: this is the Phase 1B branch of
 > [AAC_MUSIC_SUPPORT_PLAN.md](AAC_MUSIC_SUPPORT_PLAN.md) — Phase 0 confirmed
@@ -136,22 +147,17 @@ share a root cause and the fix order matters (fixing 1-2 changes what step
 
 ### Fix order (do not reorder — later steps' measurements depend on earlier ones landing first)
 
-1. **AAC read-ahead buffer**: give `Mp4FrameSource` a PSRAM ring buffer
-   (same shape as `bsp_mp3.cpp`'s `s_input`), sized for roughly 1-2 seconds
-   of encoded AAC (tens of KB), filled several frames ahead of what the
-   decoder is consuming instead of one synchronous fetch per frame. This is
-   the primary fix for symptom 1.
-2. **Cancellation responsiveness**: add an `s_stop_requested` check inside
-   `Mp4FrameSource::read_frame()`'s own read loop (not just once per frame
-   in the outer loop), so a slow/stalled network read doesn't delay a stop
-   request. Re-test symptom 2 after step 1 lands — the read-ahead buffer
-   alone may make this moot in practice; only add the extra check if slow
-   exits still reproduce.
-3. **Task topology**: split network read and PCM-feed/I2S-write into two
-   tasks (or at minimum raise decode task priority) so WiFi stack activity
-   on core 0 can't stall I2S output directly. Apply to both `bsp_mp3.cpp`
-   and `bsp_aac.cpp` for consistency — don't fix only the AAC path if MP3
-   shares the same task-topology risk.
+1. ~~**AAC read-ahead buffer**~~ — done. `Mp4FrameSource` gained a 64KB PSRAM
+   ring, filled ahead of what the decoder consumes instead of one
+   synchronous fetch per frame.
+2. ~~**Cancellation responsiveness**~~ — skipped per its own condition: exit
+   stayed fast after step 1 landed, so the extra `read_frame()`-internal
+   stop check was never added.
+3. ~~**Task topology**~~ — done for both backends: each now runs a feeder
+   task (owns all source reads, stays on core 0 with WiFi/BT) and a
+   decode+I2S-write task (moved to core 1), connected by the new
+   `SpscByteRing` (`spsc_byte_ring.h`). Hardware-confirmed: Music no longer
+   sounds segmented.
 4. **DMA buffer size**: only after 1-3 land, re-test symptom 3 and, if still
    present, increase `dma_buf_len` (e.g. 4×512 instead of 8×256). Measure
    before/after — don't tune blind.
@@ -185,3 +191,167 @@ share a root cause and the fix order matters (fixing 1-2 changes what step
 - Stop and report back after each step rather than pushing through all
   seven silently — some steps may turn out to fully resolve a symptom the
   later steps assumed they'd still need to address.
+
+## Phase 7 — Cross-backend audio-arbiter race (Radio preempting mid-teardown Music)
+
+Found on hardware while re-testing Phase 6: exit Music, immediately start
+Radio → sometimes no audio plays, and the device hangs/resets after a
+delay of a few to tens of seconds (not instantly, consistent with a
+corrupted driver/DMA state rather than an immediate fault). Root-caused by
+reading, not guessed:
+
+- [`core::AudioArbiter::acquire()`](../lib/companion_core/core/audio_arbiter.h#L23-L48)
+  lets a higher-priority owner (`RADIO` > `MUSIC`) preempt **immediately**,
+  without waiting for the current owner to actually finish tearing down.
+- `bsp_aac_stop()` only sets `s_stop_requested`; the AAC decode task keeps
+  running until it next checks that flag (once per frame), then — as of
+  Phase 6 step 3 — waits for its feeder task to go idle, *then* calls
+  `bsp_audio_amp(false)` and `bsp_audio_set_sample_rate(previous_rate)`
+  unconditionally
+  ([bsp_aac.cpp](../boards/touch_lcd_154/bsp_aac.cpp), tail of `decode()`).
+- None of [`audio.cpp`](../boards/touch_lcd_154/audio.cpp)'s hardware
+  entry points (`bsp_audio_write_stereo/mono`, `bsp_audio_set_sample_rate`
+  → `i2s_set_clk()`, `bsp_audio_amp`) take any lock or check who currently
+  holds the arbiter — they'll run for whichever task calls them.
+- So if Radio's `acquire(RADIO)` succeeds while AAC's decode task is still
+  in that teardown tail, both tasks touch the same I2S peripheral at once:
+  AAC's `bsp_audio_amp(false)` can land after Radio's `bsp_audio_amp(true)`
+  (silencing audio that's actually decoding fine — matches "no audio
+  played"), and AAC's `i2s_set_clk(previous_rate)` can race Radio's own
+  `i2s_set_clk(radio_rate)` on the same non-reentrant driver state
+  (plausible cause of the delayed hang/reset).
+- This race predates Phase 6 — it's inherent to the arbiter's asymmetric
+  priority-preemption design — but Phase 6 step 3's feeder-idle wait
+  widened the teardown window, making it noticeably easier to hit.
+
+### Fix
+
+1. **Make arbiter reads lock-free and race-safe**: change
+   `AudioArbiter::m_current`/`m_suspended` from plain enums to
+   `std::atomic<AudioOwner>`. `acquire()`/`release()` keep being called
+   only under `bsp_audio_owner_mutex()` as today (no change to existing
+   call sites' locking) — this only makes it safe to *read* `holds()`
+   from a decode loop without taking that mutex, so the hot per-frame path
+   doesn't gain a new lock.
+2. **Notice preemption immediately in the decode loop**: in both
+   `bsp_aac.cpp`'s per-frame loop and `bsp_mp3.cpp`'s per-frame loop,
+   change the stop check from `if (s_stop_requested.load(...)) break;` to
+   also break when `!s_arbiter.holds(owner)` — so losing arbitration stops
+   playback even if something preempts without calling `bsp_*_stop()`
+   first (not just the exit-then-Radio path this phase found).
+3. **Guard the teardown hardware calls**: before `decode()` calls
+   `bsp_audio_amp(false)` / `bsp_audio_set_sample_rate(previous_rate)` at
+   its tail, take `bsp_audio_owner_mutex()` and check
+   `s_arbiter.holds(owner)` (mirroring the check `release_owner_if_current()`
+   already does). Only run those two hardware calls if still true — if
+   we've been preempted, the new owner is already configuring the hardware
+   for itself, and our restore calls would stomp on it. Apply to both
+   `bsp_mp3.cpp` and `bsp_aac.cpp`.
+
+### Verification
+
+- Reproduce the original sequence (play Music, exit, immediately start
+  Radio) repeatedly on hardware before the fix to confirm the failure rate,
+  then repeat the same count after, rather than declaring it fixed from
+  one clean run.
+- Also test the reverse direction (Radio playing, switch to Music) and
+  rapid back-to-back switches, since the arbiter's preemption rule is
+  symmetric in code even though only Radio-over-Music was observed
+  failing so far.
+- Confirm Radio's background noise (Phase 6 steps 4-6, still open) isn't
+  conflated with this race in future testing — they're different bugs;
+  don't fix one and assume the other is gone too.
+
+### Phase 7 follow-up — same-owner source reuse race (Radio channel switch)
+
+Found on hardware while re-testing Phase 7 above: Music → Radio now plays
+fine (confirming the cross-backend fix), but switching Radio *channel*
+while Radio is already playing still reset the device. Different bug, same
+family: a **same-owner** reacquire (`RADIO` → `RADIO`) never releases the
+arbiter between switches (`AudioArbiter::acquire()`'s same-owner branch
+returns `true` immediately, by design, for exactly this "change stations
+without losing priority" case), so `RadioManager::selectPreset()` /
+`beginConnect()` flips state straight to `CONNECTING` with no
+`bsp_mp3_stop()` in between
+([radio_preset.h](../lib/companion_core/core/radio_preset.h#L158-L162)).
+When the async resolve for the new station completed,
+[companion_ui.cpp](../boards/touch_lcd_154/companion_ui.cpp)'s
+`update_radio()` called `m_radio_source.reset(result.stream_url)` directly
+on the single `HttpMp3Source` member still owned by the *old* station's
+decode/feeder tasks — mutating (and closing) the live
+`net::HttpStreamClient` out from under a task that might be mid-`read()`
+on it. `bsp_mp3.h`'s own doc comment on `Mp3Source` says a source "must
+remain alive until playback reaches a terminal state" — this call site
+didn't honor that. `update_music()`'s track-switch path had the identical
+shape against `m_music_source` (Music's MP3-routed tracks only; the AAC
+path allocates a fresh `Mp4FrameSource` per `decode()` call and was never
+exposed).
+
+**Fix**: replaced each single reused `HttpMp3Source` member with a
+2-element ping-pong array (`m_radio_sources[2]` / `m_music_sources[2]`,
+plus an index that flips on every successful switch). Each switch resets
+and plays the *other* slot, never the one the previous switch handed to
+the decoder — by the time that slot is reused two switches later, the
+decode task has had a full user-input (and, for Radio, an async resolve)
+round trip to finish tearing it down, well past the single-frame window
+its stop check needs. `bsp_mp3_play_source()`'s own internal handoff
+(new-pointer request under the owner mutex, sequential single decode
+task) was already safe for cross-object switches — the bug was reusing
+one object in place, not the arbiter or the decode task's own logic.
+
+Builds clean; superseded in practice by follow-up #3 below before it could
+be hardware-verified on its own — the ping-pong buffering is still correct
+and kept, but it wasn't the whole story.
+
+### Phase 7 follow-up #3 — stopped Radio source never actually closes its connection
+
+Found immediately after follow-up #2 above: on hardware, switching Radio
+channel still reset the device, now specifically while the *previous*
+channel was still audibly playing, before the next one ever started.
+Root-caused by reading, not guessed:
+
+- [`decode(Mp3Source*, owner)`](../boards/touch_lcd_154/bsp_mp3.cpp) never
+  called anything to close the network connection underneath a stopped
+  `Mp3Source` — only the SD-card path got an explicit `.close()`, and only
+  from `task_entry`, *after* `decode()` returned, not from inside it.
+- So `bsp_mp3_stop(RADIO)` only ever set a flag; the decode task noticed it
+  and stopped reading, but the `HttpMp3Source`'s underlying
+  `net::HttpStreamClient` — an HTTPS/TLS connection to
+  `esp32-cyber-backend...workers.dev` — stayed open until that ping-pong
+  slot was `reset()` for reuse two switches later (follow-up #2's fix).
+- Meanwhile `update_radio()` never called `bsp_mp3_stop()` on a channel
+  switch at all — it let the old station keep streaming (old TLS session
+  open) for the entire duration of the new preset's async resolve, which
+  itself opens a second HTTPS/TLS connection to the same backend
+  (`RadioTask::resolve_once()`), and then the new stream opens a third once
+  resolve completes. Stacking 2-3 concurrent mbedTLS sessions on an
+  ESP32-S3 is the same TLS memory-pressure failure mode
+  `http_mp3_source.h`'s own comment already documents from an earlier,
+  different bug (the removed Content-Type-probe double-connection design) —
+  not something Phase 6/7's arbiter work touches at all.
+
+**Fix**:
+1. [`bsp_mp3.h`](../boards/touch_lcd_154/bsp_mp3.h)'s `Mp3Source` interface
+   gained a `virtual void close() {}` hook (default no-op, so nothing else
+   implementing it needs to change). `decode()` now calls `source->close()`
+   right after confirming the feeder task is idle and before returning —
+   the same point in the sequence that was already the "only this task
+   touches `source` now" guarantee the feed-idle wait exists for.
+2. [`http_mp3_source.h`](../boards/touch_lcd_154/http_mp3_source.h)'s
+   `HttpMp3Source::close()` closes `m_stream` and resets state, so a
+   stopped Radio/Music stream's TLS session actually drops within a frame
+   or two of the stop request, not whenever it's next reused.
+   `SdFileSource::close()` already had the matching signature and is now
+   picked up as the override automatically; its redundant explicit
+   `task_entry`-side close after `decode()` returns was removed.
+3. [`companion_ui.cpp`](../boards/touch_lcd_154/companion_ui.cpp)'s
+   `update_radio()` now calls `bsp_mp3_stop(RADIO)` (if Radio currently
+   owns the channel) at the moment it detects a genuinely new preset
+   selection, immediately before requesting the resolve — cutting the old
+   station right away instead of leaving it running through the whole
+   resolve+reconnect window. At most one Radio-owned connection should
+   exist at a time now.
+
+Builds clean; **not yet hardware-verified** — needs the same repeated
+Radio channel-hopping trial on real hardware that reproduced both this and
+follow-up #2 before either can be called done.

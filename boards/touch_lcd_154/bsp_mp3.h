@@ -25,6 +25,15 @@ struct Mp3Source {
     // produce data. Lets decode() report ERROR_OPEN instead of a silent
     // DONE when a network source never connected.
     virtual bool failed() const { return false; }
+    // Called by decode() the moment it stops reading this source (stop
+    // request, arbiter preemption, or natural end), before decode() returns.
+    // A network source (HttpMp3Source) must drop its underlying connection
+    // here rather than waiting to be reset() for reuse -- leaving a stopped
+    // Radio/Music stream's TLS session open while the next one is resolved
+    // and opened is what caused a real-hardware reset from stacked TLS
+    // memory pressure (AAC_MP4_PHASE1B_IMPLEMENTATION_PLAN.md, Phase 7
+    // follow-up #2).
+    virtual void close() {}
 };
 
 // Lazily creates the single decoder worker. Repeated calls are safe.

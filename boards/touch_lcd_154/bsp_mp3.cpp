@@ -165,7 +165,7 @@ void feed_task_entry(void*)
     }
 }
 
-Mp3State decode(Mp3Source* source)
+Mp3State decode(Mp3Source* source, core::AudioOwner owner)
 {
     reset_diagnostics();
     if (!source || !bsp_audio_ready()) {
@@ -190,7 +190,12 @@ Mp3State decode(Mp3Source* source)
     uint32_t consecutive_failures = 0;
     uint32_t consecutive_starves = 0;
 
-    while (!s_stop_requested.load(std::memory_order_acquire)) {
+    // Break not just on an explicit stop request but also the moment we
+    // lose arbiter ownership (e.g. Radio/Music preempting mid-track) -- see
+    // Phase 7 in AAC_MP4_PHASE1B_IMPLEMENTATION_PLAN.md. holds() reads the
+    // arbiter's atomic state without the owner mutex, safe for this
+    // per-frame hot path.
+    while (!s_stop_requested.load(std::memory_order_acquire) && s_arbiter.holds(owner)) {
         if (bytes_left < REFILL_THRESHOLD) {
             if (bytes_left > 0 && read_ptr != s_input) {
                 memmove(s_input, read_ptr, bytes_left);
@@ -298,13 +303,31 @@ Mp3State decode(Mp3Source* source)
     while (!s_feed_idle.load(std::memory_order_acquire)) {
         vTaskDelay(pdMS_TO_TICKS(1));
     }
+    // Now the only task touching `source` -- safe to close it here rather
+    // than leaving that to the caller, so a stopped network source's
+    // connection actually drops immediately instead of staying open until
+    // reused (see Mp3Source::close()'s doc comment in bsp_mp3.h).
+    source->close();
+
+    // Phase 7: if we've been preempted (arbiter no longer holds `owner`),
+    // the new owner may already be configuring the I2S hardware for itself
+    // -- restoring the amp/sample-rate here would race and stomp on that.
+    // Only touch hardware state if still the current owner.
+    bool still_owns = false;
+    if (bsp_audio_owner_mutex() &&
+        xSemaphoreTake(bsp_audio_owner_mutex(), portMAX_DELAY) == pdTRUE) {
+        still_owns = s_arbiter.holds(owner);
+        xSemaphoreGive(bsp_audio_owner_mutex());
+    }
 
     if (amplifier_on) {
         memset(s_pcm, 0, 512 * sizeof(int16_t));
         bsp_audio_write_mono(s_pcm, 512);
-        bsp_audio_amp(false);
+        if (still_owns) {
+            bsp_audio_amp(false);
+        }
     }
-    if (previous_rate > 0 && bsp_audio_sample_rate() != previous_rate &&
+    if (still_owns && previous_rate > 0 && bsp_audio_sample_rate() != previous_rate &&
         !bsp_audio_set_sample_rate(previous_rate)) {
         Serial.printf("[mp3] failed to restore %u Hz audio clock\n",
                       static_cast<unsigned>(previous_rate));
@@ -351,10 +374,9 @@ void task_entry(void*)
         if (s_cancel_seq.load(std::memory_order_acquire) == requested) {
             result = Mp3State::IDLE;
         } else if (source) {
-            result = decode(source);
+            result = decode(source, owner);
         } else if (s_file_source.open(path)) {
-            result = decode(&s_file_source);
-            s_file_source.close();
+            result = decode(&s_file_source, owner);
         } else {
             result = Mp3State::ERROR_OPEN;
         }
