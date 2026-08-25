@@ -43,9 +43,10 @@ void bsp_bench_banner(void);
 void bsp_bench_menu(void);
 #endif
 
-/* 重力小球判读工具（板级可选）。BOOT 键进出，默认关闭。
- * 开着的时候它独占屏幕 —— 电平条与电池行会画在小球上面，
- * 而「球往哪边滚」是要用眼睛判读的，判据被盖住就不成其为判据。 */
+/* Melon Bullet 小游戏（板级可选，原「重力小球」IMU 轴判读工具，
+ * 2026-08-25 改造，见 demo_gravity.cpp 文件头）。BOOT 键进出，默认关闭。
+ * 开着的时候它独占屏幕 —— 电平条与电池行会画在游戏画面上面，
+ * 而这块屏幕本来就小，盖住了就没法玩。 */
 #if BSP_DEMO_GRAVITY
 bool bsp_demo_gravity_active(void);
 void bsp_demo_gravity_toggle(void);

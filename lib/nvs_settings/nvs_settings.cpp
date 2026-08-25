@@ -17,6 +17,7 @@ constexpr const char* KEY_RACER_RANKING = "racer_rank_v1";
 constexpr const char* KEY_STARSHIP_RANKING = "star_rank_v1";
 constexpr const char* KEY_VOLUME    = "vol";
 constexpr const char* KEY_BRIGHTNESS = "bright";
+constexpr const char* KEY_MELON_HIGH = "melon_hi";
 
 Preferences s_prefs;
 Preferences s_reminder_prefs;
@@ -210,6 +211,19 @@ bool set_brightness(uint8_t brightness)
     if (brightness > 100) return false;
     init();
     s_prefs.putUChar(KEY_BRIGHTNESS, brightness);
+    return true;
+}
+
+uint32_t get_melon_high_score(uint32_t default_val)
+{
+    init();
+    return s_prefs.getUInt(KEY_MELON_HIGH, default_val);
+}
+
+bool set_melon_high_score(uint32_t score)
+{
+    init();
+    s_prefs.putUInt(KEY_MELON_HIGH, score);
     return true;
 }
 

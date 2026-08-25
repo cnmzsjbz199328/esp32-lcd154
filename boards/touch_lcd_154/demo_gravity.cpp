@@ -3,156 +3,572 @@
 #include "display.h"
 #include "touch.h"
 #include "imu.h"
+#include "nvs_settings.h"
 
 #include <math.h>
+#include <string.h>
+#include <stdio.h>
 
-/* ── 重力小球：触摸与姿态的联合判读 ─────────────────────────
+/* ── Melon Bullet: a tilt-steered bounce-and-catch game ──────────────────
  *
- * 手指点屏幕生成小球，倾斜板子小球朝低处滚。
+ * 2026-08-25：这个文件原本是「重力小球」判读工具（点屏幕生成球、倾斜板子
+ * 看球往哪边滚，用来验证 IMU 三轴与屏幕坐标的方向对应）。经明确的产品决定，
+ * 直接把它改造成一个游戏：子弹在场地里弹跳，撞墙触发一段「加速+限定几次
+ * 反弹」的 BOOST，之后进入操控性更强的 STEER 窗口；玩家靠倾斜板子把子弹
+ * 引导去吃从底部抛起的西瓜得分，避开炸弹，偶尔捡到技能包获得限时增益。
+ * 玩法基本照搬 bullet_melon_demo_v2.html 的状态机（BOOST/STEER 转换、
+ * combo 计分、技能三选一），尺寸与速度常量则是给 240x240 这块屏幕重新
+ * 手调的，不是从 1280x760 参考画布等比例缩小来的 —— 那样缩出来的子弹/
+ * 西瓜只有几个像素，这块屏幕上根本看不清。
  *
- * **这不是自检项，是一个判读工具**，跟 bsp_touch_monitor() 的笔迹、
- * bsp_mic_meter() 的电平条同类：机器判不了的事情，交给眼睛。
- * 它不进 bsp_selftest_board_specific()，也不产生 PASS/WARN/FAIL，
- * 因此**不影响 baseline 日志**（回归跑的是自检，demo 默认不启动）。
+ * 下面这段 IMU 轴映射的验证记录**依然成立、依然是这个文件的判据来源**，
+ * 只是从「球往哪边滚」换成了「子弹往哪边被推」——物理量是同一个，别删。
  *
- * ── 它证的是什么 ──────────────────────────────────────────
- *
- * v0.14.0 的四角按压验了触摸坐标映射，v0.15.0 的静止模长验了加速度链路，
- * 但**两条线都没验过 IMU 三轴与屏幕坐标的方向对应** —— 而这正是本 demo 的判据：
- *
- *   小球往哪边滚 = 固件认为的「低处」在哪边。
- *   板子往哪边倾 = 物理上的「低处」在哪边。
- *   两者一致，说明下面这四个常量对了；不一致，说明它们错了。
- *
- * ⚠️ **这一条以前没有任何判据。** 静止模长是**方向无关**的标量：
- * 三轴接反、某轴符号反、x 与 y 对调，模长照样是 1000mg，自检照样 PASS。
- * v0.15.0 那句「不可能蒙对」说的是「链路通不通」，不是「方向对不对」——
- * 方向那一维，1g 判据一点都测不到。
- *
- * ── 它证不到什么（重要，别拿它当万能判据）────────────────
- *
- * ⚠️ **小球滚错方向时，这个 demo 分不出是 IMU 轴错了还是触摸坐标错了。**
- * 它把两条链路串在了一起，任何一头反了都表现为「滚的方向不对」。
- * 之所以还能用，是因为**触摸那一头已经被 v0.14.0 的四角按压单独钉死了**
- * （左上 (8,30) / 右上 (238,47) / 右下 (239,236)，无交换无镜像无偏移）。
- * 有那次结果垫底，这里的异常才能归到 IMU 一侧。
- *
- * **顺序不能反**：先有单独验过的触摸，才轮得到这个联测。
- * 拿一个双未知的联测去同时定两个未知数，是解不出来的 —— 这跟
- * TP_INT 必须带对照组、Mic 的 peak 非 0 证不到 DIN 是同一类错误。
- *
- * 另外它也证不到量程标度：小球滚快滚慢取决于下面 GRAVITY_PX_S2 这个
- * 手调的观感常量，**不是**物理量。别从「滚得挺自然」推出「4096 LSB/g 对」，
- * 那个数的依据是静止模长与 Datasheet Table 7，与本文件无关。
- */
-
-/* ── IMU 轴 → 屏幕轴的映射（v0.18.2 实机确认）─────────────
+ * ── IMU 轴 → 屏幕轴的映射（v0.18.2 实机确认，见 git 历史）───────────
  *
  * **屏幕坐标下的重力 = +（对应轴的读数），三轴符号一致，无对调。**
  *
  * 2026-08-07 实测判据（COM10）：
  *   ① 平放屏幕朝上时 `az ≈ -4030 LSB`（≈ -1g）；
  *   ② 朝任意方向倾斜，小球都朝**相反**方向滚 —— 两个屏幕轴都反。
- * 两条合起来说明三轴是**一致地**反于我原先的假设，不是某一根翻了。
+ * 两条合起来说明三轴是**一致地**反于原先「加速度计读比力」的教科书假设。
  *
- * ⚠️ **原先的假设错在哪，值得留着：** 初版按教科书那句「加速度计读的是比力，
- * 方向与重力相反」在 step() 里加了负号。①单独出现时我把它读成「z 轴指向板子
- * 背面」，并据此推出「180° 贴装必然翻转恰好两根轴，所以面内必有且只有一根反」。
- * ②把这个预测直接证伪了。**「整个矢量方向相反」能一次说通三根轴，
- * 而「某根轴翻了」需要给每根轴单独找理由** —— 当时该选前者。
+ * ⚠️ 本判据分不出这是为什么（器件直接输出重力矢量，还是比力+三轴贴装
+ * 全反），两种解释给出同一个公式，这里只验公式。改任何一个常量都要重做
+ * 上面那两条实机判据。
  *
- * ⚠️ **本判据分不出这是为什么，所以下面不写原因。** 至少两种解释都与数据相容：
- *   (A) 器件输出的是重力矢量本身而非比力，贴装与屏幕同向；
- *   (B) 器件按常规输出比力，而三轴贴装均与假设相反。
- * 注意屏幕系 (x 右, y 下, z 朝观察者) 是**左手系**，所以 (B) 的「三轴全反」
- * 在物理上是一个正经的旋转，并非不可能。两种解释给出**同一个公式**，
- * 而这个 demo 只验公式。要分开 (A)/(B) 得有贴装方向的资料或拆机看丝印 ——
- * 没有的事就不写进注释，这是 `[OK]` 与「听起来合理」的分界线。
- *
- * 改任何一个常量，都要重做上面那两条实测判据并回填 CHANGELOG。 */
-#define AXIS_X_FROM_AY   0    /* 1 = 屏幕 x 取 IMU 的 y 轴（即 x/y 对调） */
+ * ⚠️ **BLE 远程 IMU 的符号换算尚未在实机验证。** Racer 那边的
+ * `kRemoteSteeringSign = -1` 是针对 Racer 自己的操控方案调出来的，不能
+ * 直接当作「Cardputer 相对本板的贴装关系」的定论照搬过来。下面
+ * `bsp_demo_gravity_remote_imu()` 目前对远程与本地 IMU 应用同一套
+ * AXIS_* 映射，这是一个尚未验证的假设，标在这里，不要在没有实机远程
+ * 操控测试之前把它当作已验证事实写进 CHANGELOG。
+ */
+#define AXIS_X_FROM_AY   0    /* 1 = 屏幕 x 取 IMU 的 y 轴（即 x/y 对调) */
 #define AXIS_X_SIGN    (+1)
 #define AXIS_Y_SIGN    (+1)
 #define AXIS_SWAP       AXIS_X_FROM_AY
 
-/* 观感常量，纯手调，无物理含义 */
-#define GRAVITY_PX_S2   900.0f   /* 1g 对应的屏幕加速度 */
-#define RESTITUTION     0.55f    /* 撞墙后保留的速度比例 */
-#define DAMPING         0.995f   /* 每帧速度衰减，防止永动 */
-#define FRAME_MS        20       /* 50fps；再快 I2C 读 IMU 会成为瓶颈 */
-#define BALL_R          6
-#define BALL_MAX        12
-#define SPAWN_MIN_DIST  14       /* 拖动时两球的最小间距，防止连成一条实心线 */
+/* ── 场地/尺寸常量：手调给 240x240，不是等比例缩放 ──────────────────── */
+#define ARENA_X          4
+#define ARENA_Y          22
+#define ARENA_W          232
+#define ARENA_H          194
+#define ARENA_RIGHT      (ARENA_X + ARENA_W)
+#define ARENA_BOTTOM     (ARENA_Y + ARENA_H)
+
+#define BULLET_R_NORMAL  5.0f
+#define BULLET_R_BIG     8.0f
+#define MELON_R          9.0f
+#define BOMB_R           8.0f
+#define PACK_R           8.0f
+
+#define BULLET_BASE_SPEED   95.0f
+#define BULLET_BOOST_SPEED  230.0f
+#define BULLET_MIN_SPEED    70.0f
+#define STEER_BASE           150.0f
+#define TILT_DEADZONE_G       0.08f
+
+#define MELON_MAX        6
+#define BOMB_MAX         3
+#define PACK_MAX         1
+#define PARTICLE_MAX     40
+#define FLOATTEXT_MAX    8
+
+#define FRAME_MS         20      /* 50fps，与原判读工具同一条理由：再快
+                                   * I2C 读 IMU 会成为瓶颈。这里场景比
+                                   * Racer 简单得多，同档位帧率绰绰有余。 */
+#define SKILL_DURATION_S     7.0f
+#define COMBO_WINDOW_S        1.9f
+#define REMOTE_TIMEOUT_MS     300
+
+enum class BulletState : uint8_t { Normal, Boost, Decel };
+enum class Skill : uint8_t { None, Big, Shield, Magnet };
+
+typedef struct {
+    float x, y, vx, vy;
+    float r;
+    BulletState state;
+    int8_t boost_remaining;
+    float ghost;
+} bullet_t;
 
 typedef struct {
     bool  live;
     float x, y, vx, vy;
-    int   px, py;        /* 上一帧真正画在屏幕上的整像素位置，擦除用 */
+    float gravity;
+    float rot, spin, pulse;
+    float r;
+} toss_t;
+
+typedef struct {
+    bool     live;
+    float    x, y, vx, vy;
+    float    life, max_life;
+    float    size;
     uint16_t color;
-} ball_t;
+} particle_t;
 
-static ball_t   s_balls[BALL_MAX];
-static uint8_t  s_next = 0;      /* 环形覆盖：满了就顶掉最老的那颗 */
-static bool     s_active = false;
+typedef struct {
+    bool     live;
+    float    x, y;
+    float    life;
+    char     text[8];
+    uint16_t color;
+} float_text_t;
 
-static const uint16_t k_colors[] = {
-    TFT_CYAN, TFT_YELLOW, TFT_MAGENTA, TFT_GREEN, TFT_ORANGE, TFT_WHITE,
-};
+typedef struct {
+    bool     valid;
+    uint32_t seq;
+    int16_t  ax, ay;      /* mg，来自 bsp_remote_imu6_event() */
+    uint32_t received_ms;
+} remote_imu_t;
 
-bool bsp_demo_gravity_active(void) { return s_active; }
+static bullet_t     s_bullet;
+static toss_t        s_melons[MELON_MAX];
+static toss_t        s_bombs[BOMB_MAX];
+static toss_t        s_packs[PACK_MAX];
+static particle_t    s_particles[PARTICLE_MAX];
+static float_text_t  s_float_texts[FLOATTEXT_MAX];
 
-static void draw_ball(const ball_t* b, uint16_t color)
+static bool          s_active = false;
+static bool          s_paused = false;
+static bool          s_touch_prev = false;
+static uint32_t      s_score = 0;
+static uint32_t      s_high_score = 0;
+static int            s_combo = 0;
+static float          s_combo_timer = 0;
+static Skill          s_skill = Skill::None;
+static float          s_skill_timer = 0;
+static float          s_shake = 0;
+static char           s_banner[24] = "";
+static float          s_banner_timer = 0;
+
+static float s_spawn_melon_timer = 0;
+static float s_spawn_bomb_timer = 0;
+static float s_spawn_pack_timer = 0;
+
+static remote_imu_t s_remote = {};
+
+static LGFX_Sprite s_sprite(&lcd);
+static bool s_sprite_attempted = false;
+static bool s_sprite_ready = false;
+
+/* ── 小工具 ──────────────────────────────────────────────────────── */
+
+static float frand(float lo, float hi)
 {
-    lcd.fillCircle((int)b->x, (int)b->y, BALL_R, color);
+    return lo + (hi - lo) * (float)random(0, 10001) / 10000.0f;
 }
 
-static void spawn(float x, float y)
+static float distf(float x1, float y1, float x2, float y2)
 {
-    /* 离已有小球太近就不生成 —— 手指拖过屏幕时每 20ms 一颗会连成实心线，
-     * 而「哪颗球往哪边滚」是本 demo 的判据，判据得看得见才算数。 */
-    for (int i = 0; i < BALL_MAX; i++) {
-        if (!s_balls[i].live) continue;
-        const float dx = s_balls[i].x - x, dy = s_balls[i].y - y;
-        if (dx * dx + dy * dy < SPAWN_MIN_DIST * SPAWN_MIN_DIST) return;
+    const float dx = x2 - x1, dy = y2 - y1;
+    return sqrtf(dx * dx + dy * dy);
+}
+
+/* 同一套硬件验证过的轴映射，本地 IMU 与远程 IMU 共用一个函数 ——
+ * 见文件头，远程那半尚未单独在实机验证过。 */
+static void tilt_axis_map(float ax_g, float ay_g, float* dx, float* dy)
+{
+#if AXIS_SWAP
+    *dx = AXIS_X_SIGN * ay_g;
+    *dy = AXIS_Y_SIGN * ax_g;
+#else
+    *dx = AXIS_X_SIGN * ax_g;
+    *dy = AXIS_Y_SIGN * ay_g;
+#endif
+}
+
+static void set_banner(const char* text, float t)
+{
+    strncpy(s_banner, text, sizeof(s_banner) - 1);
+    s_banner[sizeof(s_banner) - 1] = 0;
+    s_banner_timer = t;
+}
+
+static int count_live(const toss_t* arr, int n)
+{
+    int c = 0;
+    for (int i = 0; i < n; i++) if (arr[i].live) c++;
+    return c;
+}
+
+static void spawn_particle(float x, float y, float vx, float vy, float life, float size, uint16_t color)
+{
+    for (int i = 0; i < PARTICLE_MAX; i++) {
+        if (s_particles[i].live) continue;
+        s_particles[i] = { true, x, y, vx, vy, life, life, size, color };
+        return;
+    }
+}
+
+static void burst(float x, float y, int count, uint16_t color)
+{
+    for (int i = 0; i < count; i++) {
+        const float a = frand(0.0f, 6.2832f);
+        const float s = frand(40.0f, 140.0f);
+        spawn_particle(x, y, cosf(a) * s, sinf(a) * s, frand(0.25f, 0.55f), frand(1.0f, 3.0f), color);
+    }
+}
+
+static void text_pop(float x, float y, const char* text, uint16_t color)
+{
+    for (int i = 0; i < FLOATTEXT_MAX; i++) {
+        if (s_float_texts[i].live) continue;
+        s_float_texts[i].live = true;
+        s_float_texts[i].x = x;
+        s_float_texts[i].y = y;
+        s_float_texts[i].life = 1.0f;
+        strncpy(s_float_texts[i].text, text, sizeof(s_float_texts[i].text) - 1);
+        s_float_texts[i].text[sizeof(s_float_texts[i].text) - 1] = 0;
+        s_float_texts[i].color = color;
+        return;
+    }
+}
+
+static toss_t make_toss(float r, float up_lo, float up_hi, float side, float grav_lo, float grav_hi)
+{
+    toss_t o{};
+    o.live = true;
+    o.r = r;
+    o.x = frand(ARENA_X + r + 4, ARENA_X + ARENA_W - r - 4);
+    o.y = ARENA_BOTTOM - frand(4.0f, 12.0f);
+    o.vx = frand(-side, side);
+    o.vy = -frand(up_lo, up_hi);
+    o.gravity = frand(grav_lo, grav_hi);
+    o.rot = frand(-1.2f, 1.2f);
+    o.spin = frand(-2.5f, 2.5f);
+    o.pulse = frand(0.0f, 6.2832f);
+    return o;
+}
+
+static void spawn_melon()
+{
+    for (int i = 0; i < MELON_MAX; i++) {
+        if (s_melons[i].live) continue;
+        s_melons[i] = make_toss(MELON_R, 230.0f, 300.0f, 55.0f, 240.0f, 300.0f);
+        return;
+    }
+}
+
+static void spawn_bomb()
+{
+    for (int i = 0; i < BOMB_MAX; i++) {
+        if (s_bombs[i].live) continue;
+        s_bombs[i] = make_toss(BOMB_R, 210.0f, 290.0f, 55.0f, 240.0f, 300.0f);
+        return;
+    }
+}
+
+static void spawn_pack()
+{
+    for (int i = 0; i < PACK_MAX; i++) {
+        if (s_packs[i].live) continue;
+        s_packs[i] = make_toss(PACK_R, 200.0f, 270.0f, 45.0f, 240.0f, 300.0f);
+        return;
+    }
+}
+
+static void update_toss_array(toss_t* arr, int n, float dt)
+{
+    for (int i = 0; i < n; i++) {
+        toss_t& o = arr[i];
+        if (!o.live) continue;
+        o.pulse += dt * 3.2f;
+        o.rot += o.spin * dt;
+        o.vy += o.gravity * dt;
+        o.x += o.vx * dt;
+        o.y += o.vy * dt;
+
+        if (o.x - o.r < ARENA_X) { o.x = ARENA_X + o.r; o.vx = fabsf(o.vx) * 0.8f; }
+        else if (o.x + o.r > ARENA_RIGHT) { o.x = ARENA_RIGHT - o.r; o.vx = -fabsf(o.vx) * 0.8f; }
+
+        if (o.y - o.r > ARENA_BOTTOM + 40.0f) o.live = false;
+    }
+}
+
+static void choose_skill()
+{
+    const int pick = (int)frand(0.0f, 2.999f);
+    s_skill = pick == 0 ? Skill::Big : pick == 1 ? Skill::Shield : Skill::Magnet;
+    s_skill_timer = SKILL_DURATION_S;
+    if (s_skill == Skill::Big) s_bullet.r = BULLET_R_BIG;
+    set_banner(s_skill == Skill::Big ? "SKILL: BIG" :
+               s_skill == Skill::Shield ? "SKILL: SHIELD" : "SKILL: MAGNET", 1.2f);
+}
+
+static void clear_skill()
+{
+    if (s_skill == Skill::Big) s_bullet.r = BULLET_R_NORMAL;
+    s_skill = Skill::None;
+    s_skill_timer = 0;
+}
+
+static void normalize_speed(float target)
+{
+    float s = sqrtf(s_bullet.vx * s_bullet.vx + s_bullet.vy * s_bullet.vy);
+    if (s < 1.0f) s = 1.0f;
+    s_bullet.vx = s_bullet.vx / s * target;
+    s_bullet.vy = s_bullet.vy / s * target;
+}
+
+static void trigger_boost()
+{
+    s_bullet.state = BulletState::Boost;
+    s_bullet.boost_remaining = 3;
+    normalize_speed(BULLET_BOOST_SPEED);
+    set_banner("BOOST x3", 0.7f);
+    if (s_shake < 5.0f) s_shake = 5.0f;
+}
+
+static void finish_boost()
+{
+    s_bullet.state = BulletState::Decel;
+    s_bullet.ghost = 0;
+    set_banner("STEER!", 0.8f);
+}
+
+static void wall_bounce(bool axis_x)
+{
+    if (axis_x) s_bullet.vx = -s_bullet.vx; else s_bullet.vy = -s_bullet.vy;
+
+    if (s_bullet.state == BulletState::Normal || s_bullet.state == BulletState::Decel) {
+        trigger_boost();
+        return;
     }
 
-    ball_t* b = &s_balls[s_next];
-    if (b->live) draw_ball(b, TFT_BLACK);      /* 顶掉最老的那颗，先擦掉 */
-
-    b->live  = true;
-    b->x     = x;
-    b->y     = y;
-    b->vx    = 0;
-    b->vy    = 0;
-    b->px    = (int)x;
-    b->py    = (int)y;
-    b->color = k_colors[s_next % (sizeof(k_colors) / sizeof(k_colors[0]))];
-    draw_ball(b, b->color);
-
-    s_next = (uint8_t)((s_next + 1) % BALL_MAX);
+    s_bullet.boost_remaining--;
+    if (s_shake < 4.0f) s_shake = 4.0f;
+    if (s_bullet.boost_remaining <= 0) {
+        finish_boost();
+    } else {
+        normalize_speed(BULLET_BOOST_SPEED);
+        char b[16];
+        snprintf(b, sizeof(b), "BOOST x%d", s_bullet.boost_remaining);
+        set_banner(b, 0.4f);
+    }
 }
+
+static void reset_game()
+{
+    s_paused = false;
+    s_score = 0;
+    s_combo = 0;
+    s_combo_timer = 0;
+    s_skill = Skill::None;
+    s_skill_timer = 0;
+    s_shake = 0;
+    s_banner[0] = 0;
+    s_banner_timer = 0;
+
+    for (auto& m : s_melons) m.live = false;
+    for (auto& b : s_bombs) b.live = false;
+    for (auto& p : s_packs) p.live = false;
+    for (auto& p : s_particles) p.live = false;
+    for (auto& f : s_float_texts) f.live = false;
+
+    s_spawn_melon_timer = 0.2f;
+    s_spawn_bomb_timer = 1.0f;
+    s_spawn_pack_timer = 4.0f;
+
+    s_bullet = {};
+    s_bullet.x = ARENA_X + ARENA_W / 2.0f;
+    s_bullet.y = ARENA_Y + ARENA_H / 2.0f;
+    s_bullet.vx = 70.0f;
+    s_bullet.vy = -55.0f;
+    s_bullet.r = BULLET_R_NORMAL;
+    s_bullet.state = BulletState::Normal;
+
+    spawn_melon();
+    spawn_melon();
+    spawn_melon();
+    spawn_bomb();
+}
+
+/* ── 渲染：LGFX_Sprite 双缓冲，PSRAM 分配失败则直接画 lcd（无闪烁保证，
+ * 但至少能玩）。写法照搬 racer_renderer.cpp 的 begin()/end() 生命周期。 */
+
+static bool sprite_begin()
+{
+    if (s_sprite_attempted) return s_sprite_ready;
+    s_sprite_attempted = true;
+    s_sprite.setColorDepth(16);
+    s_sprite.setPsram(true);
+    s_sprite_ready = (s_sprite.createSprite(BSP_LCD_W, BSP_LCD_H) != nullptr);
+    if (!s_sprite_ready) {
+        Serial.println("[melon] PSRAM sprite unavailable; direct-draw fallback");
+    } else {
+        Serial.println("[melon] PSRAM sprite ready: 240x240 RGB565");
+    }
+    return s_sprite_ready;
+}
+
+static void sprite_end()
+{
+    if (s_sprite_ready) s_sprite.deleteSprite();
+    s_sprite_ready = false;
+    s_sprite_attempted = false;
+}
+
+template <typename Canvas>
+static void draw_toss(Canvas& c, const toss_t& o, uint16_t body, uint16_t accent, float ox, float oy)
+{
+    if (!o.live) return;
+    const int x = (int)(o.x + ox), y = (int)(o.y + oy), r = (int)o.r;
+    c.fillCircle(x, y, r, body);
+    c.drawCircle(x, y, r, accent);
+}
+
+template <typename Canvas>
+static void draw_scene(Canvas& c)
+{
+    c.fillScreen(TFT_BLACK);
+
+    float ox = 0, oy = 0;
+    if (s_shake > 0.3f) {
+        ox = frand(-s_shake, s_shake);
+        oy = frand(-s_shake, s_shake);
+    }
+
+    const uint16_t arena_col = s_bullet.state == BulletState::Boost ? TFT_YELLOW :
+                                s_bullet.state == BulletState::Decel ? TFT_CYAN : TFT_NAVY;
+    c.drawRect(ARENA_X, ARENA_Y, ARENA_W, ARENA_H, arena_col);
+
+    for (int i = 0; i < MELON_MAX; i++) draw_toss(c, s_melons[i], TFT_GREEN, TFT_DARKGREEN, ox, oy);
+    for (int i = 0; i < BOMB_MAX; i++)  draw_toss(c, s_bombs[i], TFT_BLACK, TFT_RED, ox, oy);
+    for (int i = 0; i < PACK_MAX; i++)  draw_toss(c, s_packs[i], TFT_MAGENTA, TFT_WHITE, ox, oy);
+
+    for (int i = 0; i < PARTICLE_MAX; i++) {
+        const particle_t& p = s_particles[i];
+        if (!p.live) continue;
+        c.fillCircle((int)(p.x + ox), (int)(p.y + oy), (int)p.size, p.color);
+    }
+
+    const uint16_t bullet_col = s_bullet.state == BulletState::Boost ? TFT_YELLOW : TFT_WHITE;
+    c.fillCircle((int)(s_bullet.x + ox), (int)(s_bullet.y + oy), (int)s_bullet.r, bullet_col);
+
+    c.setFont(&fonts::Font0);
+    c.setTextSize(1);
+
+    for (int i = 0; i < FLOATTEXT_MAX; i++) {
+        const float_text_t& f = s_float_texts[i];
+        if (!f.live) continue;
+        c.setTextColor(f.color, TFT_BLACK);
+        c.drawString(f.text, (int)(f.x + ox) - 8, (int)(f.y + oy));
+    }
+
+    if (s_banner_timer > 0) {
+        c.setTextColor(TFT_CYAN, TFT_BLACK);
+        c.drawString(s_banner, ARENA_X + 40, ARENA_Y + 4);
+    }
+
+    if (s_combo > 1 && s_combo_timer > 0) {
+        char line[16];
+        snprintf(line, sizeof(line), "COMBO x%d", s_combo);
+        c.setTextColor(TFT_ORANGE, TFT_BLACK);
+        c.drawString(line, ARENA_X + 2, ARENA_BOTTOM + 4);
+    }
+
+    // ---- HUD bar ----
+    c.fillRect(0, 0, BSP_LCD_W, 20, TFT_BLACK);
+    char line[24];
+    snprintf(line, sizeof(line), "S %lu", (unsigned long)s_score);
+    c.setTextColor(TFT_WHITE, TFT_BLACK);
+    c.drawString(line, 3, 2);
+    snprintf(line, sizeof(line), "B %lu", (unsigned long)s_high_score);
+    c.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    c.drawString(line, 3, 11);
+
+    const char* state_txt = s_bullet.state == BulletState::Boost ? "BOOST" :
+                             s_bullet.state == BulletState::Decel ? "STEER" : "";
+    if (state_txt[0]) {
+        c.setTextColor(s_bullet.state == BulletState::Boost ? TFT_YELLOW : TFT_CYAN, TFT_BLACK);
+        c.drawString(state_txt, 120, 2);
+    }
+
+    if (s_skill != Skill::None) {
+        const char* nm = s_skill == Skill::Big ? "BIG" : s_skill == Skill::Shield ? "SHIELD" : "MAGNET";
+        snprintf(line, sizeof(line), "%s %.1fs", nm, (double)s_skill_timer);
+        c.setTextColor(TFT_MAGENTA, TFT_BLACK);
+        c.drawString(line, 150, 11);
+    }
+
+    if (s_paused) {
+        c.fillRect(58, 96, 124, 46, TFT_BLACK);
+        c.drawRect(58, 96, 124, 46, TFT_WHITE);
+        c.setTextColor(TFT_WHITE, TFT_BLACK);
+        c.drawString("PAUSED", 92, 108);
+        c.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+        c.drawString("KEY: resume", 68, 122);
+    }
+}
+
+static void render()
+{
+    if (s_sprite_ready) {
+        draw_scene(s_sprite);
+        s_sprite.pushSprite(0, 0);
+    } else {
+        draw_scene(lcd);
+    }
+}
+
+/* ── 对外入口：interactive_test.cpp 只认这几个函数 ─────────────────── */
+
+bool bsp_demo_gravity_active(void) { return s_active; }
 
 void bsp_demo_gravity_toggle(void)
 {
     s_active = !s_active;
 
     if (s_active) {
-        for (int i = 0; i < BALL_MAX; i++) s_balls[i].live = false;
-        s_next = 0;
-        lcd.fillScreen(TFT_BLACK);
-        bsp_ui_status(0, "GRAVITY DEMO");
-        bsp_ui_status(1, "tap=ball tilt=roll");
-        bsp_ui_status(2, "BOOT=exit");
-        Serial.println("[demo] 重力小球：点屏幕生成小球，倾斜板子看它往哪边滚。");
-        Serial.println("[demo] 判据 = 小球滚的方向与板子倾斜的方向一致。");
-        Serial.println("[demo] ⚠️ 滚错方向说明 IMU 轴映射错（触摸坐标 v0.14.0 已单独验过）。");
-        Serial.println("[demo] 再按 BOOT 退出。退出后屏幕内容不恢复，复位即可。");
+        randomSeed((uint32_t)millis() ^ (uint32_t)esp_random());
+        sprite_begin();
+        s_high_score = ecp::settings::get_melon_high_score(0);
+        s_remote = {};
+        s_touch_prev = false;
+        reset_game();
+        bsp_ui_status(0, "MELON BULLET");
+        bsp_ui_status(1, "tilt=steer KEY=pause");
+        bsp_ui_status(2, "touch=restart BOOT=exit");
+        Serial.println("[melon] enter: tilt steers the bullet into melons, avoid bombs.");
     } else {
+        if (s_score > s_high_score) s_high_score = s_score;
+        ecp::settings::set_melon_high_score(s_high_score);
+        sprite_end();
         lcd.fillScreen(TFT_BLACK);
         bsp_ui_status(0, "demo off, reset to");
         bsp_ui_status(1, "see selftest again");
-        Serial.println("[demo] 退出重力小球。");
+        Serial.println("[melon] exit.");
     }
+}
+
+void bsp_demo_gravity_key(const char* key)
+{
+    if (!s_active || !key) return;
+    if (strcmp(key, "enter") == 0) {
+        s_paused = !s_paused;
+        Serial.printf("[melon] %s\n", s_paused ? "paused" : "resumed");
+    }
+}
+
+void bsp_demo_gravity_remote_imu(uint32_t seq, int16_t ax_mg, int16_t ay_mg, int16_t az_mg,
+                                  int16_t gx_dps, int16_t gy_dps, int16_t gz_dps, uint32_t received_ms)
+{
+    (void)az_mg; (void)gx_dps; (void)gy_dps; (void)gz_dps;
+    if (!s_active) return;
+    if (s_remote.valid && (int32_t)(seq - s_remote.seq) < 0) return;
+    s_remote.valid = true;
+    s_remote.seq = seq;
+    s_remote.ax = ax_mg;
+    s_remote.ay = ay_mg;
+    s_remote.received_ms = received_ms;
+}
+
+void bsp_demo_gravity_remote_disconnect(void)
+{
+    s_remote.valid = false;
 }
 
 void bsp_demo_gravity_step(void)
@@ -165,130 +581,207 @@ void bsp_demo_gravity_step(void)
     const float dt = (millis() - last) / 1000.0f;
     last = millis();
 
-    /* ① 触摸：手指在哪就在哪生成小球 */
-    bsp_touch_point_t p;
-    if (bsp_touch_ready() && bsp_touch_read(&p)) {
-        /* 夹到边界内侧，否则贴边生成的球一半在屏外，看不出滚没滚 */
-        float x = p.x, y = p.y;
-        if (x < BALL_R) x = BALL_R;
-        if (y < BALL_R) y = BALL_R;
-        if (x > BSP_LCD_W - 1 - BALL_R) x = BSP_LCD_W - 1 - BALL_R;
-        if (y > BSP_LCD_H - 1 - BALL_R) y = BSP_LCD_H - 1 - BALL_R;
-        spawn(x, y);
+    /* 触摸下降沿 -> 上升沿：一按下就重开一局，最高分不清零。 */
+    bsp_touch_point_t tp;
+    const bool touch_now = bsp_touch_ready() && bsp_touch_read(&tp);
+    if (touch_now && !s_touch_prev) {
+        reset_game();
+        Serial.println("[melon] restart (touch)");
+    }
+    s_touch_prev = touch_now;
+
+    if (s_paused) { render(); return; }
+
+    if (s_banner_timer > 0) s_banner_timer -= dt;
+    s_shake = (s_shake > 0.05f) ? s_shake * powf(0.04f, dt) : 0.0f;
+    if (s_combo_timer > 0) s_combo_timer -= dt; else s_combo = 0;
+    if (s_skill_timer > 0) {
+        s_skill_timer -= dt;
+        if (s_skill_timer <= 0) clear_skill();
     }
 
-    /* ② 姿态：读一次加速度，换算成屏幕坐标下的重力方向 */
-    bsp_imu_raw_t raw;
-    float gx = 0, gy = 0;
-    const bool imu_ok = bsp_imu_ready() && bsp_imu_read(&raw);
-
-    if (imu_ok) {
-        const float ax_g = (float)raw.ax / BSP_QMI8658_ACC_LSB_PER_G;
-        const float ay_g = (float)raw.ay / BSP_QMI8658_ACC_LSB_PER_G;
-
-        /* 无负号：实测三轴符号与「比力」那套假设一致地相反，见文件头。
-         * v0.18.1 这里是 -，两个方向的球都滚反了。 */
-#if AXIS_SWAP
-        gx = AXIS_X_SIGN * ay_g * GRAVITY_PX_S2;
-        gy = AXIS_Y_SIGN * ax_g * GRAVITY_PX_S2;
-#else
-        gx = AXIS_X_SIGN * ax_g * GRAVITY_PX_S2;
-        gy = AXIS_Y_SIGN * ay_g * GRAVITY_PX_S2;
-#endif
+    s_spawn_melon_timer -= dt;
+    s_spawn_bomb_timer -= dt;
+    s_spawn_pack_timer -= dt;
+    if (s_spawn_melon_timer <= 0 && count_live(s_melons, MELON_MAX) < MELON_MAX) {
+        spawn_melon();
+        if (frand(0.0f, 1.0f) < 0.25f) spawn_melon();
+        s_spawn_melon_timer = frand(0.45f, 1.05f);
+    }
+    if (s_spawn_bomb_timer <= 0 && count_live(s_bombs, BOMB_MAX) < BOMB_MAX) {
+        spawn_bomb();
+        s_spawn_bomb_timer = frand(1.2f, 2.4f);
+    }
+    if (s_spawn_pack_timer <= 0 && count_live(s_packs, PACK_MAX) < PACK_MAX) {
+        spawn_pack();
+        s_spawn_pack_timer = frand(6.0f, 9.0f);
     }
 
-    /* 每秒一行，供串口留档。**这是本 demo 唯一的机器可读输出** ——
-     * 「往哪边滚」靠眼睛，但滚错时要回答「固件以为低处在哪」，得有这行数。
-     * 屏幕上的现象与这行数对不上，说明错在渲染不在 IMU。
-     *
-     * ⚠️ **读失败时也要打。** 初版把这行放在 `if (imu_ok)` 里面，于是
-     * IMU 读不到 = 一个字节都不输出 = 与「demo 没进」「板子没跑」三种情况
-     * 在串口上长得一模一样。球不动的时候，最需要分开的正是这三种。
-     * 这是本仓库反复栽的同一个跟头的又一形态：**沉默不是信息。** */
-    if (millis() - log_last >= 1000) {
+    update_toss_array(s_melons, MELON_MAX, dt);
+    update_toss_array(s_bombs, BOMB_MAX, dt);
+    update_toss_array(s_packs, PACK_MAX, dt);
+
+    /* ── 姿态：本地 IMU 与新鲜的远程 IMU 二选一，远程优先（同 racer_app
+     * 的 build_input() 思路），共用同一套已验证的轴映射函数。 */
+    float dirx = 0, diry = 0;
+    const bool remote_fresh = s_remote.valid && (millis() - s_remote.received_ms <= REMOTE_TIMEOUT_MS);
+    bool tilt_ok = false;
+    if (remote_fresh) {
+        const float ax_g = (float)s_remote.ax / 1000.0f;
+        const float ay_g = (float)s_remote.ay / 1000.0f;
+        tilt_axis_map(ax_g, ay_g, &dirx, &diry);
+        tilt_ok = true;
+    } else {
+        bsp_imu_raw_t raw;
+        if (bsp_imu_ready() && bsp_imu_read(&raw)) {
+            const float ax_g = (float)raw.ax / BSP_QMI8658_ACC_LSB_PER_G;
+            const float ay_g = (float)raw.ay / BSP_QMI8658_ACC_LSB_PER_G;
+            tilt_axis_map(ax_g, ay_g, &dirx, &diry);
+            tilt_ok = true;
+        }
+    }
+    const float tilt_mag = sqrtf(dirx * dirx + diry * diry);
+    if (tilt_mag > TILT_DEADZONE_G) {
+        dirx /= tilt_mag;
+        diry /= tilt_mag;
+    } else {
+        dirx = 0;
+        diry = 0;
+    }
+
+    if (millis() - log_last >= 2000) {
         log_last = millis();
-        if (imu_ok) {
-            Serial.printf("[demo] a=%+5d,%+5d,%+5d LSB -> 屏幕重力 %+6.0f,%+6.0f px/s2 | 球 %d\n",
-                          raw.ax, raw.ay, raw.az, gx, gy, s_next);
+        Serial.printf("[melon] src=%s state=%d score=%lu best=%lu combo=%d\n",
+                      remote_fresh ? "remote" : (tilt_ok ? "local" : "none"),
+                      (int)s_bullet.state, (unsigned long)s_score,
+                      (unsigned long)s_high_score, s_combo);
+    }
+
+    if (s_skill == Skill::Magnet) {
+        for (int i = 0; i < MELON_MAX; i++) {
+            toss_t& m = s_melons[i];
+            if (!m.live) continue;
+            const float dx = s_bullet.x - m.x, dy = s_bullet.y - m.y;
+            const float d = sqrtf(dx * dx + dy * dy);
+            if (d < 70.0f && d > 1.0f) {
+                m.vx += dx / d * 40.0f * dt;
+                m.vy += dy / d * 55.0f * dt;
+            }
+        }
+    }
+
+    const float control_factor = s_bullet.state == BulletState::Boost ? 0.32f :
+                                  s_bullet.state == BulletState::Decel ? 1.35f : 1.0f;
+    const float steer_power = STEER_BASE * control_factor;
+    if (dirx != 0 || diry != 0) {
+        s_bullet.vx += dirx * steer_power * dt;
+        s_bullet.vy += diry * steer_power * dt;
+    }
+
+    const float desired = s_bullet.state == BulletState::Boost ? BULLET_BOOST_SPEED :
+                           s_bullet.state == BulletState::Decel ? BULLET_MIN_SPEED : BULLET_BASE_SPEED;
+    float speed = sqrtf(s_bullet.vx * s_bullet.vx + s_bullet.vy * s_bullet.vy);
+    if (speed < 1.0f) speed = 1.0f;
+    const float rate = s_bullet.state == BulletState::Decel ? 3.5f : 2.0f;
+    const float new_speed = speed + (desired - speed) * (1.0f - expf(-rate * dt));
+    s_bullet.vx = s_bullet.vx / speed * new_speed;
+    s_bullet.vy = s_bullet.vy / speed * new_speed;
+
+    if (s_bullet.state == BulletState::Decel) {
+        if (fabsf(new_speed - BULLET_MIN_SPEED) < 12.0f) {
+            s_bullet.ghost += dt;
+            if (s_bullet.ghost > 1.25f) {
+                s_bullet.state = BulletState::Normal;
+                s_bullet.ghost = 0;
+            }
         } else {
-            Serial.printf("[demo] IMU 读失败 (ready=%d) —— 球不会动，但 demo 在跑 | 球 %d\n",
-                          bsp_imu_ready() ? 1 : 0, s_next);
+            s_bullet.ghost = 0;
         }
     }
 
-    /* ③ 积分 + 边界反弹 */
-    const float x_max = BSP_LCD_W - 1 - BALL_R;
-    const float y_max = BSP_LCD_H - 1 - BALL_R;
+    s_bullet.x += s_bullet.vx * dt;
+    s_bullet.y += s_bullet.vy * dt;
 
-    for (int i = 0; i < BALL_MAX; i++) {
-        ball_t* b = &s_balls[i];
-        if (!b->live) continue;
+    bool bounced_x = false, bounced_y = false;
+    if (s_bullet.x - s_bullet.r <= ARENA_X) { s_bullet.x = ARENA_X + s_bullet.r; bounced_x = true; }
+    else if (s_bullet.x + s_bullet.r >= ARENA_RIGHT) { s_bullet.x = ARENA_RIGHT - s_bullet.r; bounced_x = true; }
+    if (s_bullet.y - s_bullet.r <= ARENA_Y) { s_bullet.y = ARENA_Y + s_bullet.r; bounced_y = true; }
+    else if (s_bullet.y + s_bullet.r >= ARENA_BOTTOM) { s_bullet.y = ARENA_BOTTOM - s_bullet.r; bounced_y = true; }
+    if (bounced_x) wall_bounce(true);
+    if (bounced_y) wall_bounce(false);
 
-        b->vx = (b->vx + gx * dt) * DAMPING;
-        b->vy = (b->vy + gy * dt) * DAMPING;
-        b->x += b->vx * dt;
-        b->y += b->vy * dt;
-
-        if (b->x < BALL_R) { b->x = BALL_R; b->vx = -b->vx * RESTITUTION; }
-        if (b->y < BALL_R) { b->y = BALL_R; b->vy = -b->vy * RESTITUTION; }
-        if (b->x > x_max)  { b->x = x_max;  b->vx = -b->vx * RESTITUTION; }
-        if (b->y > y_max)  { b->y = y_max;  b->vy = -b->vy * RESTITUTION; }
-    }
-
-    /* ④ 球之间互相推开。
-     *
-     * ⚠️ **这一步不是为了好看，是判据能不能看见的前提。**
-     * 所有球受到的加速度完全相同、初速都是 0，所以它们**同步平移**，
-     * 撞墙之后精确重叠地堆在同一个角 —— 屏幕上看起来只剩一颗。
-     * v0.18.2 之前正是如此（实机反馈：「点出多个球，后面只剩一个」）。
-     * 这与半径 3 改 5 是同一条教训：判据看不清楚，就不成其为判据。
-     *
-     * 只做位置分离、不交换动量：这不是物理引擎，堆成一小堆能看清个数就够了。
-     * 12 颗球 66 对，50fps 下开销可以忽略。 */
-    for (int i = 0; i < BALL_MAX; i++) {
-        if (!s_balls[i].live) continue;
-        for (int j = i + 1; j < BALL_MAX; j++) {
-            if (!s_balls[j].live) continue;
-
-            float dx = s_balls[j].x - s_balls[i].x;
-            float dy = s_balls[j].y - s_balls[i].y;
-            float d2 = dx * dx + dy * dy;
-            const float min_d = 2.0f * BALL_R;
-
-            if (d2 >= min_d * min_d) continue;
-
-            /* 完全重合时 d2 为 0，法线没有定义 —— 随便给个方向把它们岔开，
-             * 否则会永远卡在同一点上（而这正是最常出现的那种情形）。 */
-            float d = sqrtf(d2);
-            if (d < 0.001f) { dx = (float)(i - j); dy = 1.0f; d = sqrtf(dx * dx + 1.0f); }
-
-            const float push = (min_d - d) * 0.5f;
-            const float nx = dx / d, ny = dy / d;
-            s_balls[i].x -= nx * push;  s_balls[i].y -= ny * push;
-            s_balls[j].x += nx * push;  s_balls[j].y += ny * push;
+    for (int i = 0; i < MELON_MAX; i++) {
+        toss_t& m = s_melons[i];
+        if (!m.live) continue;
+        if (distf(s_bullet.x, s_bullet.y, m.x, m.y) < s_bullet.r + m.r) {
+            m.live = false;
+            s_combo++;
+            s_combo_timer = COMBO_WINDOW_S;
+            const int combo_bonus = (s_combo - 1) < 9 ? (s_combo - 1) : 9;
+            const uint32_t gain = 100 + (uint32_t)combo_bonus * 25;
+            s_score += gain;
+            burst(m.x, m.y, 10, TFT_GREEN);
+            char t[8];
+            snprintf(t, sizeof(t), "+%lu", (unsigned long)gain);
+            text_pop(m.x, m.y, t, TFT_GREEN);
+            if (s_shake < 3.0f) s_shake = 3.0f;
         }
     }
 
-    /* ⑤ 渲染：**先擦全部，再画全部。**
-     *
-     * ⚠️ 不能边擦边画。擦除是在旧位置画一个黑圆，球重叠时那个黑圆会把
-     * 已经画好的邻居一起抹掉 —— 与④那条一起，构成了「只剩一颗球」的另一半原因。
-     * 分成两趟之后，擦除只会碰到本帧还没画的东西。
-     *
-     * 画的那一趟无条件画（不判断有没有移动）：重叠区被邻居擦掉的部分
-     * 每帧都会被补回来。12 颗 r=6 的圆约 1400 像素，SPI 上开销很小。 */
-    for (int i = 0; i < BALL_MAX; i++) {
-        ball_t* b = &s_balls[i];
-        if (!b->live) continue;
-        if ((int)b->x != b->px || (int)b->y != b->py) {
-            lcd.fillCircle(b->px, b->py, BALL_R, TFT_BLACK);
+    for (int i = 0; i < BOMB_MAX; i++) {
+        toss_t& b = s_bombs[i];
+        if (!b.live) continue;
+        if (distf(s_bullet.x, s_bullet.y, b.x, b.y) < s_bullet.r + b.r) {
+            b.live = false;
+            if (s_skill == Skill::Shield) {
+                burst(b.x, b.y, 12, TFT_CYAN);
+                text_pop(b.x, b.y, "BLOCK", TFT_CYAN);
+            } else {
+                s_score = (s_score > 200) ? s_score - 200 : 0;
+                s_combo = 0;
+                s_combo_timer = 0;
+                burst(b.x, b.y, 14, TFT_ORANGE);
+                text_pop(b.x, b.y, "-200", TFT_RED);
+                s_shake = 8.0f;
+            }
         }
     }
-    for (int i = 0; i < BALL_MAX; i++) {
-        ball_t* b = &s_balls[i];
-        if (!b->live) continue;
-        b->px = (int)b->x;
-        b->py = (int)b->y;
-        draw_ball(b, b->color);
+
+    for (int i = 0; i < PACK_MAX; i++) {
+        toss_t& p = s_packs[i];
+        if (!p.live) continue;
+        if (distf(s_bullet.x, s_bullet.y, p.x, p.y) < s_bullet.r + p.r) {
+            p.live = false;
+            burst(p.x, p.y, 12, TFT_MAGENTA);
+            choose_skill();
+            s_spawn_pack_timer = frand(6.0f, 9.0f);
+        }
     }
+
+    for (int i = 0; i < PARTICLE_MAX; i++) {
+        particle_t& p = s_particles[i];
+        if (!p.live) continue;
+        p.life -= dt;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.vx *= powf(0.06f, dt);
+        p.vy *= powf(0.06f, dt);
+        p.vy += 90.0f * dt;
+        if (p.life <= 0) p.live = false;
+    }
+
+    for (int i = 0; i < FLOATTEXT_MAX; i++) {
+        float_text_t& f = s_float_texts[i];
+        if (!f.live) continue;
+        f.life -= dt;
+        f.y -= 28.0f * dt;
+        if (f.life <= 0) f.live = false;
+    }
+
+    if (s_score > s_high_score) {
+        s_high_score = s_score;
+        ecp::settings::set_melon_high_score(s_high_score);
+    }
+
+    render();
 }

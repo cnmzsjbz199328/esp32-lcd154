@@ -6,10 +6,12 @@
 // bsp_selftest_count() About page) -- the two differences worth calling out:
 //   - 240x240 screen (vs lcd_085's 128x128): rows are roomier, no need for
 //     lcd_085's tight-budget compact layout.
-//   - This board already had a real, well-documented diagnostic tool wired
-//     to BOOT (boards/touch_lcd_154/demo_gravity.cpp -- the touch+IMU
-//     gravity-ball tool that's the only judged proof the IMU axis mapping
-//     is correct, see that file's header comment). Adding
+//   - This board already had a real, well-documented tool wired to BOOT
+//     (boards/touch_lcd_154/demo_gravity.cpp -- originally an IMU-axis
+//     diagnostic, repurposed 2026-08-25 into "Melon Bullet," a tilt-steered
+//     bounce-and-catch game; the axis-mapping verification story that made
+//     the diagnostic trustworthy is preserved in that file's header comment
+//     and still backs the game's steering). Adding
 //     BSP_INTERACTIVE_LAUNCHER means bsp_interactive_test_active() is now
 //     permanently true, so loop()'s old `#if BSP_DEMO_GRAVITY` BOOT-edge
 //     block (src/main.cpp) becomes unreachable exactly the same way the
@@ -56,6 +58,10 @@
 bool bsp_demo_gravity_active(void);
 void bsp_demo_gravity_toggle(void);
 void bsp_demo_gravity_step(void);
+void bsp_demo_gravity_key(const char* key);
+void bsp_demo_gravity_remote_imu(uint32_t seq, int16_t ax_mg, int16_t ay_mg, int16_t az_mg,
+                                  int16_t gx_dps, int16_t gy_dps, int16_t gz_dps, uint32_t received_ms);
+void bsp_demo_gravity_remote_disconnect(void);
 
 // boards/touch_lcd_154/board.cpp -- no header for these either
 // (selftest.cpp forward-declares the same trio the same way).
@@ -835,10 +841,14 @@ void dispatch_key(const char* key, const char* char_val = "") {
             // KEY hold also exits (BOOT-toggle, the demo's own original
             // convention, is handled directly in poll_local_buttons()/
             // bsp_remote_key_event below since it maps to a different key
-            // than the rest of this state machine uses).
+            // than the rest of this state machine uses). KEY tap and the
+            // BLE remote "enter" key both pause/resume the game; the game
+            // itself decides what that means.
             if (strcmp(key, "back") == 0) {
                 if (bsp_demo_gravity_active()) bsp_demo_gravity_toggle();
                 s_page = Page::Home;
+            } else if (strcmp(key, "enter") == 0) {
+                bsp_demo_gravity_key("enter");
             }
             break;
     }
@@ -1099,9 +1109,12 @@ void show_startup_splash(void) {
 }  // namespace
 
 // ---- BLE remote hooks (extern "C", weak-symbol overrides) --------------
-// Gravity Demo intentionally remains local-only. Racer and Starship are the
-// only pages that consume the optional six-axis hook, so remote posture
-// cannot change the diagnostic demo's axis judgement.
+// Racer, Starship, and GravityDemo (Melon Bullet) all consume the six-axis
+// hook -- GravityDemo used to be the one exception (it was a local-only IMU
+// diagnostic), but now that it's gameplay rather than a calibration judge,
+// the Standard Input Equivalence Principle applies to it like any other
+// page: a BLE controller's tilt must steer the bullet the same way local
+// tilt does.
 
 extern "C" void bsp_remote_key_event(const char* key, const char* event, const char* char_val) {
     if (s_page == Page::Racer) {
@@ -1126,11 +1139,16 @@ extern "C" void bsp_remote_imu6_event(uint32_t seq, int16_t ax, int16_t ay, int1
         starship_app_handle_remote_imu(seq, ax, ay, az, gx, gy, gz, millis());
         return;
     }
+    if (s_page == Page::GravityDemo) {
+        bsp_demo_gravity_remote_imu(seq, ax, ay, az, gx, gy, gz, millis());
+        return;
+    }
 }
 
 extern "C" void bsp_remote_imu_disconnected(void) {
     racer_app_handle_remote_disconnect();
     starship_app_handle_remote_disconnect();
+    bsp_demo_gravity_remote_disconnect();
 }
 
 extern "C" void bsp_remote_volume_event(uint8_t volume) {

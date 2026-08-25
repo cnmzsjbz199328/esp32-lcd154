@@ -51,6 +51,10 @@ bool clear_starship_ranking_blob(void);
 uint8_t get_volume(uint8_t default_val = 80);
 bool set_volume(uint8_t volume);
 
+// Melon Bullet high score (boards/touch_lcd_154/demo_gravity.cpp)
+uint32_t get_melon_high_score(uint32_t default_val = 0);
+bool set_melon_high_score(uint32_t score);
+
 // Brightness setting (0..100)
 uint8_t get_brightness(uint8_t default_val = 100);
 bool set_brightness(uint8_t brightness);

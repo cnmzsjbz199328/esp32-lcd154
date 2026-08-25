@@ -32,7 +32,7 @@ constexpr uint16_t ICON_SIDE = TFT_LIGHTGREY;
 
 const HomeCarouselItem s_items[HOME_CAROUSEL_ITEM_COUNT] = {
     {"Settings", HomeCarouselIcon::Settings},
-    {"Gravity", HomeCarouselIcon::Gravity},
+    {"Melon", HomeCarouselIcon::Gravity},
     {"Science Lab", HomeCarouselIcon::Science},
     {"Reminder", HomeCarouselIcon::Reminder},
     {"Radio", HomeCarouselIcon::Radio},
