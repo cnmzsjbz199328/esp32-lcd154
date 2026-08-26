@@ -4,6 +4,7 @@
 #include "touch.h"
 #include "imu.h"
 #include "nvs_settings.h"
+#include "melon_audio.h"
 
 #include <math.h>
 #include <string.h>
@@ -57,6 +58,11 @@
 #define ARENA_RIGHT      (ARENA_X + ARENA_W)
 #define ARENA_BOTTOM     (ARENA_Y + ARENA_H)
 
+/* 近黑而非纯黑，破除死黑背景 —— 同 starship_renderer.cpp 的
+ * kDeepSpaceColor 思路（RGB565 0x0008：极暗蓝黑，不是灰阶意义上的黑）。 */
+#define ARENA_BG_COLOR   0x0008
+#define ARENA_DOT_COLOR  0x2104   /* 暗蓝灰，比背景亮一档但远不到描边亮度 */
+
 #define BULLET_R_NORMAL  5.0f
 #define BULLET_R_BIG     8.0f
 #define MELON_R          9.0f
@@ -74,6 +80,8 @@
 #define PACK_MAX         1
 #define PARTICLE_MAX     40
 #define FLOATTEXT_MAX    8
+#define TRAIL_LEN         7      /* ~140ms of comet tail @ FRAME_MS */
+#define ARENA_DOT_MAX    14
 
 #define FRAME_MS         20      /* 50fps，与原判读工具同一条理由：再快
                                    * I2C 读 IMU 会成为瓶颈。这里场景比
@@ -124,12 +132,34 @@ typedef struct {
     uint32_t received_ms;
 } remote_imu_t;
 
+/* 子弹拖尾：定长环形缓冲，每帧推入当前位置，渲染时从旧到新画，
+ * 半径和颜色随年龄衰减模拟发光尾迹（RGB565 没有 alpha，靠颜色插值凑）。 */
+typedef struct {
+    bool  live;
+    float x, y;
+} trail_point_t;
+
+/* 场地里的暗点缀，固定种子、不随机重排 —— 破除纯黑背景，做法照搬
+ * starship_renderer.cpp 的确定性星场（kNearStars/kFarStars）思路。 */
+typedef struct {
+    uint8_t ox, oy;   /* ARENA_X/ARENA_Y 内的相对偏移 */
+} arena_dot_t;
+
 static bullet_t     s_bullet;
 static toss_t        s_melons[MELON_MAX];
 static toss_t        s_bombs[BOMB_MAX];
 static toss_t        s_packs[PACK_MAX];
 static particle_t    s_particles[PARTICLE_MAX];
 static float_text_t  s_float_texts[FLOATTEXT_MAX];
+static trail_point_t s_trail[TRAIL_LEN];
+static int            s_trail_head = 0;
+static bool           s_high_score_announced = false;
+
+static const arena_dot_t kArenaDots[ARENA_DOT_MAX] = {
+    {14, 18}, {40, 60}, {70, 12}, {96, 100}, {120, 40}, {150, 130},
+    {180, 20}, {205, 80}, {24, 150}, {60, 175}, {110, 165}, {160, 175},
+    {200, 150}, {225, 100},
+};
 
 static bool          s_active = false;
 static bool          s_paused = false;
@@ -165,6 +195,29 @@ static float distf(float x1, float y1, float x2, float y2)
 {
     const float dx = x2 - x1, dy = y2 - y1;
     return sqrtf(dx * dx + dy * dy);
+}
+
+/* RGB565 没有独立 alpha 通道，拖尾的"渐暗"靠逐通道线性插值模拟。 */
+static uint16_t lerp_color565(uint16_t from, uint16_t to, float t)
+{
+    if (t <= 0.0f) return from;
+    if (t >= 1.0f) return to;
+    const int fr = (from >> 11) & 0x1F, fg = (from >> 5) & 0x3F, fb = from & 0x1F;
+    const int tr = (to >> 11) & 0x1F, tg = (to >> 5) & 0x3F, tb = to & 0x1F;
+    const int r = fr + (int)((tr - fr) * t);
+    const int g = fg + (int)((tg - fg) * t);
+    const int b = fb + (int)((tb - fb) * t);
+    return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+/* Combo -> 反馈强度档位（0..3），震屏/粒子数/连击音高统一按这个走，
+ * 这样"这次反馈对应多大的事件"能被玩家一眼分辨。 */
+static int combo_tier(int combo)
+{
+    if (combo <= 1) return 0;
+    if (combo <= 3) return 1;
+    if (combo <= 6) return 2;
+    return 3;
 }
 
 /* 同一套硬件验证过的轴映射，本地 IMU 与远程 IMU 共用一个函数 ——
@@ -296,6 +349,8 @@ static void choose_skill()
     if (s_skill == Skill::Big) s_bullet.r = BULLET_R_BIG;
     set_banner(s_skill == Skill::Big ? "SKILL: BIG" :
                s_skill == Skill::Shield ? "SKILL: SHIELD" : "SKILL: MAGNET", 1.2f);
+    melon_audio_event(s_skill == Skill::Big ? MelonAudioEvent::SkillBig :
+                       s_skill == Skill::Shield ? MelonAudioEvent::SkillShield : MelonAudioEvent::SkillMagnet);
 }
 
 static void clear_skill()
@@ -320,6 +375,7 @@ static void trigger_boost()
     normalize_speed(BULLET_BOOST_SPEED);
     set_banner("BOOST x3", 0.7f);
     if (s_shake < 5.0f) s_shake = 5.0f;
+    melon_audio_event(MelonAudioEvent::Boost);
 }
 
 static void finish_boost()
@@ -361,12 +417,15 @@ static void reset_game()
     s_shake = 0;
     s_banner[0] = 0;
     s_banner_timer = 0;
+    s_high_score_announced = false;
 
     for (auto& m : s_melons) m.live = false;
     for (auto& b : s_bombs) b.live = false;
     for (auto& p : s_packs) p.live = false;
     for (auto& p : s_particles) p.live = false;
     for (auto& f : s_float_texts) f.live = false;
+    for (auto& t : s_trail) t.live = false;
+    s_trail_head = 0;
 
     s_spawn_melon_timer = 0.2f;
     s_spawn_bomb_timer = 1.0f;
@@ -423,7 +482,7 @@ static void draw_toss(Canvas& c, const toss_t& o, uint16_t body, uint16_t accent
 template <typename Canvas>
 static void draw_scene(Canvas& c)
 {
-    c.fillScreen(TFT_BLACK);
+    c.fillScreen(ARENA_BG_COLOR);
 
     float ox = 0, oy = 0;
     if (s_shake > 0.3f) {
@@ -435,6 +494,11 @@ static void draw_scene(Canvas& c)
                                 s_bullet.state == BulletState::Decel ? TFT_CYAN : TFT_NAVY;
     c.drawRect(ARENA_X, ARENA_Y, ARENA_W, ARENA_H, arena_col);
 
+    for (int i = 0; i < ARENA_DOT_MAX; i++) {
+        const arena_dot_t& d = kArenaDots[i];
+        c.drawPixel(ARENA_X + d.ox + (int)ox, ARENA_Y + d.oy + (int)oy, ARENA_DOT_COLOR);
+    }
+
     for (int i = 0; i < MELON_MAX; i++) draw_toss(c, s_melons[i], TFT_GREEN, TFT_DARKGREEN, ox, oy);
     for (int i = 0; i < BOMB_MAX; i++)  draw_toss(c, s_bombs[i], TFT_BLACK, TFT_RED, ox, oy);
     for (int i = 0; i < PACK_MAX; i++)  draw_toss(c, s_packs[i], TFT_MAGENTA, TFT_WHITE, ox, oy);
@@ -443,6 +507,20 @@ static void draw_scene(Canvas& c)
         const particle_t& p = s_particles[i];
         if (!p.live) continue;
         c.fillCircle((int)(p.x + ox), (int)(p.y + oy), (int)p.size, p.color);
+    }
+
+    /* 拖尾：从最旧的点开始画，半径和颜色随年龄往背景色衰减，最新的点
+     * 最接近子弹本体大小/颜色，制造"越亮越近"的彗星尾迹感。 */
+    const uint16_t trail_base = s_bullet.state == BulletState::Boost ? TFT_YELLOW : TFT_CYAN;
+    for (int age = TRAIL_LEN - 1; age >= 0; age--) {
+        const int idx = (s_trail_head - 1 - age + TRAIL_LEN * 2) % TRAIL_LEN;
+        const trail_point_t& t = s_trail[idx];
+        if (!t.live) continue;
+        const float fade = 1.0f - (float)age / (float)TRAIL_LEN;
+        const uint16_t col = lerp_color565(ARENA_BG_COLOR, trail_base, fade * 0.75f);
+        const int r = (int)(s_bullet.r * fade * 0.8f);
+        if (r < 1) continue;
+        c.fillCircle((int)(t.x + ox), (int)(t.y + oy), r, col);
     }
 
     const uint16_t bullet_col = s_bullet.state == BulletState::Boost ? TFT_YELLOW : TFT_WHITE;
@@ -525,6 +603,7 @@ void bsp_demo_gravity_toggle(void)
     if (s_active) {
         randomSeed((uint32_t)millis() ^ (uint32_t)esp_random());
         sprite_begin();
+        melon_audio_begin();
         s_high_score = ecp::settings::get_melon_high_score(0);
         s_remote = {};
         s_touch_prev = false;
@@ -536,6 +615,7 @@ void bsp_demo_gravity_toggle(void)
     } else {
         if (s_score > s_high_score) s_high_score = s_score;
         ecp::settings::set_melon_high_score(s_high_score);
+        melon_audio_end();
         sprite_end();
         lcd.fillScreen(TFT_BLACK);
         bsp_ui_status(0, "demo off, reset to");
@@ -577,6 +657,12 @@ void bsp_demo_gravity_step(void)
     static uint32_t log_last = 0;
 
     if (!s_active) return;
+
+    /* 音频要跟主循环的实际调用频率走，不能跟着下面这条 20ms 门槛走 ——
+     * DMA 缓冲虽然有 ~128ms 深度，但每次只喂 kChunkSamples，跟着
+     * FRAME_MS 节奏喂会喂不满，长一点的音效会被拖慢/听起来卡。 */
+    melon_audio_step();
+
     if (millis() - last < FRAME_MS) return;
     const float dt = (millis() - last) / 1000.0f;
     last = millis();
@@ -710,6 +796,9 @@ void bsp_demo_gravity_step(void)
     if (bounced_x) wall_bounce(true);
     if (bounced_y) wall_bounce(false);
 
+    s_trail[s_trail_head] = { true, s_bullet.x, s_bullet.y };
+    s_trail_head = (s_trail_head + 1) % TRAIL_LEN;
+
     for (int i = 0; i < MELON_MAX; i++) {
         toss_t& m = s_melons[i];
         if (!m.live) continue;
@@ -720,11 +809,18 @@ void bsp_demo_gravity_step(void)
             const int combo_bonus = (s_combo - 1) < 9 ? (s_combo - 1) : 9;
             const uint32_t gain = 100 + (uint32_t)combo_bonus * 25;
             s_score += gain;
-            burst(m.x, m.y, 10, TFT_GREEN);
+            /* 反馈强度按 combo 档位走：小吃小抖，连击大爆炸大字，
+             * 玩家一眼就能分出"这次反馈对应多大的事件"。 */
+            const int tier = combo_tier(s_combo);
+            static const uint16_t kEatColors[4] = {TFT_GREEN, TFT_GREENYELLOW, TFT_YELLOW, TFT_ORANGE};
+            const uint16_t eat_col = kEatColors[tier];
+            burst(m.x, m.y, 8 + tier * 4, eat_col);
             char t[8];
             snprintf(t, sizeof(t), "+%lu", (unsigned long)gain);
-            text_pop(m.x, m.y, t, TFT_GREEN);
-            if (s_shake < 3.0f) s_shake = 3.0f;
+            text_pop(m.x, m.y, t, eat_col);
+            const float tier_shake = 2.0f + (float)tier * 1.6f;
+            if (s_shake < tier_shake) s_shake = tier_shake;
+            melon_audio_event_eat((uint8_t)tier);
         }
     }
 
@@ -736,6 +832,8 @@ void bsp_demo_gravity_step(void)
             if (s_skill == Skill::Shield) {
                 burst(b.x, b.y, 12, TFT_CYAN);
                 text_pop(b.x, b.y, "BLOCK", TFT_CYAN);
+                if (s_shake < 2.0f) s_shake = 2.0f;
+                melon_audio_event(MelonAudioEvent::Shield);
             } else {
                 s_score = (s_score > 200) ? s_score - 200 : 0;
                 s_combo = 0;
@@ -743,6 +841,7 @@ void bsp_demo_gravity_step(void)
                 burst(b.x, b.y, 14, TFT_ORANGE);
                 text_pop(b.x, b.y, "-200", TFT_RED);
                 s_shake = 8.0f;
+                melon_audio_event(MelonAudioEvent::Bomb);
             }
         }
     }
@@ -753,6 +852,8 @@ void bsp_demo_gravity_step(void)
         if (distf(s_bullet.x, s_bullet.y, p.x, p.y) < s_bullet.r + p.r) {
             p.live = false;
             burst(p.x, p.y, 12, TFT_MAGENTA);
+            if (s_shake < 2.5f) s_shake = 2.5f;
+            melon_audio_event(MelonAudioEvent::SkillPickup);
             choose_skill();
             s_spawn_pack_timer = frand(6.0f, 9.0f);
         }
@@ -779,6 +880,11 @@ void bsp_demo_gravity_step(void)
     }
 
     if (s_score > s_high_score) {
+        if (!s_high_score_announced) {
+            s_high_score_announced = true;
+            melon_audio_event(MelonAudioEvent::HighScore);
+            set_banner("NEW BEST!", 1.4f);
+        }
         s_high_score = s_score;
         ecp::settings::set_melon_high_score(s_high_score);
     }
