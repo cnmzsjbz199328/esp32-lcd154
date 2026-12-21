@@ -1,5 +1,61 @@
 # [Unreleased] - 2026-08-20
 
+## Radio 破音修复：分块解码、预缓冲与整帧保护 — 2026-12-22
+
+电台持续破音、音乐没有，有两个原因。
+一是 FIP 和 BBC World Service 对 HTTP/1.1 请求回 `Transfer-Encoding: chunked`
+（分块 4096 B / 约 1400 B），而 `HttpStreamClient::read()` 读的是原始 socket，
+分块头每秒 4～5 次混进 MP3 数据。用 PC 抓 12 秒设备会收到的原始字节，ffmpeg 解码
+报错 FIP 172 条、BBC 193 条；同样的数据去掉分块后为 0。P0 日志里 BBC 的 74 bad frames
+和 `-6` 也是这个原因。
+二是饥饿：lwIP TCP 窗口固定 5760 B，从这里到这些电台 RTT 100～330 ms，链路只有实时码率的
+1.2～3 倍；原来收到第一个字节就开播，环形缓冲只有 32 KB。断流时还会把不足一帧的数据交给 Helix，
+Helix 先吃掉帧头和边信息才报 `INDATA_UNDERFLOW`，这一帧就丢了，下一帧又按缺数据的比特池解码。
+音乐走附近的 CDN/Worker，是带长度的文件，开播前先暂存 64 KB，所以没有这些问题。
+
+- P0：新增 `lib/companion_services/net/chunked_decoder.h`（纯 C++11，有 native 测试），
+  `HttpStreamClient` 收集 `Transfer-Encoding` 头，分块响应在 `read()` 里就地去掉分块头；
+  分块格式出错时断流（READ_FAILED），不把后面的字节当音频。AAC 路径共用同一客户端，同样受益。
+- P1：`bsp_mp3.cpp` 的环形缓冲由 32 KB 改为 256 KB（PSRAM）；攒够 1.5 s 才开播，
+  码率取首个帧头；播放中断流后暂停，攒够 3 s 再继续，不再来一点播一点。流没结束时，
+  输入不足一个最大帧（1441 B）不调用 `MP3Decode`，`INDATA_UNDERFLOW` 时把 Helix 吃掉的
+  帧头还回去。5 秒超时改为"等待中 5 秒没有新字节"，含义和以前一样。
+- `bsp_mp3_starves()` 改为只统计开播后断流的次数，不再把连接、预缓冲期间每 10 ms 的等待都算进去。
+  播放页 `WAITS` 改名 `GAPS`。缓冲百分比按 256 KB 计算，数值会比以前小。
+
+代码在 110dac8（P0）和 9b49476（P1）。验证：native 59/59（新增 2 个分块测试，含任意切分点）。
+本机 PATH 上排第一的 MSYS2 gcc 16.1 的 `cc1` 会静默失败，这次改用 scoop gcc 15.2 跑测试，
+属于工具链问题，和本次改动无关。在 9b49476 的独立 worktree 里 clean 构建，镜像不含工作区里
+另一条未提交的返回手势改动：RAM 103624 B，Flash 2007225 B，镜像 2007584 B，SHA256
+`eac9e20f19b0bfc4270aa13bdb3ab6444f7710e8be6a7fd7f618c8ac1742d077`，Key 扫描通过。
+核对 COM10 的 USB 303A:1001、MAC、16 MB、实际分区表和活动 app0（写前 app0 就是 P1 镜像
+a803c93f，回滚镜像保留）后，只写 0x10000～0x1FAFFF；读回一致，otadata 未变，NVS 未读写。
+启动自检 10 PASS / 4 WARN / 0 FAIL。经 BLE 每台播放 120 s，7 分钟串口里没有 panic、assert 或重启：
+
+| 台 | 传输 | 开播前缓冲 | 实际播放 | bad frames | 断流 |
+|---|---|---|---|---|---|
+| BBC World Service（24 kHz，56 kbps） | chunked | 3440 ms，27019 B | 117.7 s | 2 | 0 |
+| Radio Paradise（44.1 kHz，128 kbps） | 不分块 | 700 ms，28193 B | 119.2 s | 0 | 0 |
+| FIP（48 kHz，128 kbps） | chunked | 2451 ms，26720 B | 116.2 s | 3 | 0 |
+
+修复前：BBC 约 4 秒内累计 74 bad frames，然后 `-6` 解码失败；Radio Paradise 每次 21～29 次 starve。
+BBC/FIP 每 2 分钟仍有 2～3 个 bad frames，来源未查明（PC 上 12 秒抓包一次性解码为 0）。
+证据：`C:\Users\tj169\esp32-lcd154-images\gemini-0.24.0-radio-audio-eac9e20f\`，
+含 clean 构建、Key 扫描、设备/分区/写入/读回日志、`serial_run.log`、`ble_radio.log`、测试脚本和 SHA256SUMS。
+
+PC 回放：用真实 `decode()` 和 Helix 回放 FIP 抓包，模拟 TCP 报文段到达和 8×256 的 I2S DMA，
+与一次性解码的参考 PCM 逐帧比对（共 688 帧）：
+
+| 场景 | 新代码 | 旧代码 |
+|---|---|---|
+| 远端台 1.2×，卡顿 1.5 s + 2.5 s | 与参考逐字节一致；1 次 3.8 s 重缓冲 | 70 次断音，267 帧解错，457 帧丢失 |
+| 近端台 2.9×，突发后卡顿 3 s | 一致，无断音 | 1 次断音，6 帧解错，14 帧丢失 |
+| 1.05×，每 1.5 s 卡 300 ms | 一致；1 次 3.5 s 重缓冲 | 146 次断音，327 帧解错，571 帧丢失 |
+
+**未验证：破音是否消失还没有人耳确认。** 也没测：播客台、Music/AAC 回归、电台后进 Gemini
+（256 KB PSRAM 缓冲能否被 `bsp_mp3_release_idle()` 释放）、触摸与实体按键、画面。
+真正断流时声音仍是硬切（P2 淡入淡出未做）。设备停在 Home。
+
 ## Radio P1 分类浏览与播放页 — 2026-12-22
 
 用户确认概念图后明确要求启动 P1，覆盖此前 P0 阶段门槛；BBC 播放故障继续记为未解决。
