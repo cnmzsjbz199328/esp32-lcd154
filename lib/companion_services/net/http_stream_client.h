@@ -4,6 +4,7 @@
 
 #if defined(ARDUINO)
 #include <HTTPClient.h>
+#include <memory>
 #endif
 
 namespace net {
@@ -28,7 +29,14 @@ public:
 
 private:
 #if defined(ARDUINO)
-    HTTPClient m_http;
+    // A fresh HTTPClient for every open(), never one reused across streams.
+    // Arduino-ESP32 2.0.17's HTTPClient::end() keeps its WiFiClient when the
+    // connection has already dropped, and the next begin() of an https URL
+    // then has TLSTraits::verify() cast that plain WiFiClient to
+    // WiFiClientSecure and write past the end of it -- heap corruption that
+    // reset the board when a Radio slot went from an http to an https
+    // station (core dump, 2026-12-21).
+    std::unique_ptr<HTTPClient> m_http;
 #endif
     bool m_open{false};
     HttpResult m_result{HttpResult::CONNECT_FAILED};

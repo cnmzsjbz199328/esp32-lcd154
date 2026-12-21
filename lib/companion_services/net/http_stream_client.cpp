@@ -3,6 +3,7 @@
 #if defined(ARDUINO)
 #include <Arduino.h>
 #include <WiFi.h>
+#include <new>
 #endif
 
 namespace net {
@@ -19,25 +20,32 @@ HttpResult HttpStreamClient::open(const char* url)
         m_result = HttpResult::NO_NETWORK;
         return m_result;
     }
-    m_http.setConnectTimeout(5000);
-    m_http.setTimeout(8000);
+    m_http.reset(new (std::nothrow) HTTPClient());
+    if (!m_http) {
+        Serial.println("[http_stream] no memory for an HTTP client");
+        m_result = HttpResult::CONNECT_FAILED;
+        return m_result;
+    }
+    m_http->setConnectTimeout(5000);
+    m_http->setTimeout(8000);
     static const char* kCollectHeaders[] = {"Content-Type"};
-    m_http.collectHeaders(kCollectHeaders, 1);
-    if (!m_http.begin(url)) {
+    m_http->collectHeaders(kCollectHeaders, 1);
+    if (!m_http->begin(url)) {
         Serial.printf("[http_stream] begin() rejected %s\n", url);
+        m_http.reset();
         m_result = HttpResult::BAD_URL;
         return m_result;
     }
-    const int code = m_http.GET();
+    const int code = m_http->GET();
     if (code != HTTP_CODE_OK) {
         Serial.printf("[http_stream] GET %s failed (%d)\n", url, code);
-        m_http.end();
+        m_http.reset();  // the destructor stops the client even if it is not connected
         m_result = code > 0 ? HttpResult::HTTP_ERROR : HttpResult::CONNECT_FAILED;
         return m_result;
     }
-    const int length = m_http.getSize();
+    const int length = m_http->getSize();
     m_content_length = length > 0 ? static_cast<uint32_t>(length) : 0;
-    strncpy(m_content_type, m_http.header("Content-Type").c_str(),
+    strncpy(m_content_type, m_http->header("Content-Type").c_str(),
             sizeof(m_content_type) - 1);
     m_content_type[sizeof(m_content_type) - 1] = '\0';
     m_open = true;
@@ -53,11 +61,15 @@ HttpResult HttpStreamClient::open(const char* url)
 size_t HttpStreamClient::read(uint8_t* dst, size_t len)
 {
 #if defined(ARDUINO)
-    if (!m_open || !dst || len == 0) return 0;
-    WiFiClient* stream = m_http.getStreamPtr();
+    if (!m_open || !m_http || !dst || len == 0) return 0;
+    WiFiClient* stream = m_http->getStreamPtr();
+    // The task reading is the one using the client, so a stream that is
+    // over is released right here rather than holding its socket and TLS
+    // memory until the next open().
     if (!stream) {
         m_open = false;
         m_result = HttpResult::READ_FAILED;
+        m_http.reset();
         return 0;
     }
     const size_t avail = static_cast<size_t>(stream->available());
@@ -65,6 +77,7 @@ size_t HttpStreamClient::read(uint8_t* dst, size_t len)
         if (!stream->connected()) {
             m_open = false;
             m_result = HttpResult::ENDED;
+            m_http.reset();
         }
         return 0;
     }
@@ -82,7 +95,10 @@ size_t HttpStreamClient::read(uint8_t* dst, size_t len)
 void HttpStreamClient::close()
 {
 #if defined(ARDUINO)
-    if (m_open) m_http.end();
+    // Only an open stream is torn down here: while open() is still running
+    // on the reading task, m_open is false and the client is that task's.
+    // open() and read() release a client whose stream failed or ended.
+    if (m_open) m_http.reset();
 #endif
     m_open = false;
     m_content_length = 0;
