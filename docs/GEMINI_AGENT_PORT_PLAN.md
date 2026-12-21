@@ -1,6 +1,6 @@
 # Gemini Agent 移植与小智替换计划
 
-日期：2026-12-21。状态：**P0～P4 已实现并通过离线检查，已烧录到本板（COM10）并启动；真机功能验收未测（见 §13.4、§13.6）。**
+日期：2026-12-21。状态：**歌曲播放及播放后退出 Music 重进 Gemini 已获用户确认，f2938938 串口亦有一次 Ready 证据。亮度的 PWM 写后同步回归已通过，28cefd55 已烧录、回读一致并通过启动自检；新版实际调暗待用户确认（未测，见 §13.12～§13.13）。**
 
 ## 1. 用户目标和边界
 
@@ -12,7 +12,8 @@
 不是新增免费额度；本地冷却也不会自动跨设备同步。
 
 本次只交付计划文档与启动提示词：**未修改固件，未复制 Key，未调用 API，未编译或烧录。**
-后续实施默认先完成代码、离线检查、构建和镜像检查；每次烧录都须用户另行明确同意。
+后续实施默认先完成代码、离线检查、构建和镜像检查。2026-12-21 用户最新授权：“同意，并且要求以后都不再单独要求授权”。
+本项目后续常规烧录不再逐次询问；仍先核对本板 COM10/MAC、实际分区与活动 app0，仅写已核对的 app0，保留 NVS。
 Cardputer 的烧录许可不能用于本板。用户要求时才提交或推送。
 
 ## 2. 已检查的代码基线
@@ -233,7 +234,7 @@ C:\Users\tj169\.cardputer\gemini_api_key_backup2
 | P2 配置/真实协议适配 | 本板 NVS、三槽配置 parser/CDC、模型设置、可信 TLS 和网络任务；先用本地服务器故障注入，不调用真实服务 | 大于 28 KB 的流式消息、最大帧界限、close/timeout/CA 失败、两次预算和无重放通过；Key 不进固件 |
 | P3 音频/完整交互 | 音频 arbiter/半双工/16 kHz 路径与有界重采样；触摸/按钮/远程等价；文字键盘、字幕、取消与资源退出；MVP 两项设置工具 | 离线音频长度/分块/采样率正确；目标镜像通过；具备可交付手动测试的正常固件 |
 | P4 本板能力扩展 | IMU、App 跳转、成绩、WiFi 按矩阵接入；SD/提醒另设明确范围 | 声明只含已实现能力；mock 参数/去重/取消通过；无硬编码 Cardputer App/文件路径 |
-| P5 手动验收/交付 | 整理镜像、分区/Key/调试检查、申请本次烧录同意；用户少量手测；记录真实结果 | 正常固件、已测/未测清单、回滚方案、脱敏日志；不强行补跑旧批量用例 |
+| P5 手动验收/交付 | 整理镜像、分区/Key/调试检查；按现有授权烧录，用户少量手测；记录真实结果 | 正常固件、已测/未测清单、回滚方案、脱敏日志；不强行补跑旧批量用例 |
 
 阶段可连续推进，编译、离线检查、可逆实现不需逐阶段等待批准；不要做完 P0 便停在建议。
 硬件/API 所需的必要用户动作才形成等待点，等待时先完成所有独立工作。不要为未获准的烧录/大量调用绕开限制。
@@ -270,9 +271,12 @@ Live 1 / 3.8 试用分开、按需进行，不将其作为自动跑完的清单�
 - 历史本板使用 COM10、Cardputer 使用 COM8，**都不是当前端口确认**。烧录前识别本板串口、芯片和 16 MB flash，不能误烧 Cardputer。
 - 本机 `default_16MB.csv`：NVS `0x9000/0x5000`，otadata `0xE000/0x2000`，app0 `0x10000/0x640000`、app1 `0x650000/0x640000`。
   这是构建配置，不保证当前设备活动槽；先读实际分区/活动应用，校验镜像 fit，只有确认后才提出本次写入范围。
-- 每次 flash 需本次明确同意。日常升级优先只写已核对的应用范围并独立校验；不直接运行可能写 bootloader/分区表的默认 upload，
+- 用户已于 2026-12-21 授权后续本项目常规烧录不再单独询问，取代原“每次 flash 需本次明确同意”的要求。
+  日常升级只写已核对的应用范围并独立校验；不直接运行可能写 bootloader/分区表的默认 upload，
   不擦 NVS/小智绑定/文件系统，不擅自改分区；若确需改变，先说明具体变更并另获同意。
-- 保存仓库外的旧正常镜像和最小敏感区域快照；记录镜像大小/哈希、构建标志。不要上传备份，不用源 Cardputer 镜像作为回滚。
+- 保存仓库外的旧正常镜像和已有最小敏感区域快照；记录镜像大小/哈希、构建标志。不要上传备份，不用源 Cardputer 镜像作为回滚。
+  三 Key 写入后，按用户最新要求不再将 NVS 回读保存为文件；改为启动后停在 Gemini 设置页、关闭串口监视器，再用
+  `python -B tools/gemini/provision_key.py COM10 --verify` 确认三槽 MATCH。该检查只确认 Gemini Key，不作为其他命名空间未变的证据。
 - 校验脚本按退出码和实际工具的成功提示判断，不能只认单一英文短语。即时烧录前快照须保留到新镜像验证、启动及设置比对全部完成后再删除，
   异常时先保留必要的私有恢复证据，不能再次出现“误判成功为失败后把唯一比对基准提前删掉”。
 - 如确需测试控制台，单独产物/单独同意，结束恢复正常版；普通凭据配置协议可以保留，任意按键注入不能留在正常固件。
@@ -290,12 +294,14 @@ Key 已获准复用 ~/.cardputer/gemini_api_key、gemini_api_key_backup、gemini
 保持 PlatformIO/Arduino 与 BSP 分层，复用唯一音频 arbiter，处理共享 I2S/采样率、15 KB WebSocket 限制和可信 TLS。
 保留 Live 1 手动选项、4 Live 默认固定、3.8 本板手动试用后显式启用；一次连接最多两次，按项目/模型冷却，Ready 后不切换或重放。
 测试以离线和用户手动真机为主；不启动真实 API 批量、探测、定时重试或 Key 轮询。少量真实复现先说明指令和次数。
-每次烧录前必须重新取得我本次明确同意，先核对目标设备/实际分区；不擦 NVS、不误写 Cardputer。没有要求不要提交或推送。
-完成独立工作、离线检查、正常版构建和三 Key/调试入口镜像检查，再把具体固件与手动验收步骤交给我确认。
+用户已授权本项目后续常规烧录不再逐次询问；每次仍先核对目标设备/实际分区，只写 app0，不擦 NVS、不误写 Cardputer。没有要求不要提交或推送。
+完成独立工作、离线检查、正常版构建和三 Key/调试入口镜像检查，按已有授权核对设备后只写 app0，再交付具体固件记录与手动验收步骤。
 用中文报告，持续更新本计划的进度与真实证据；未测项目明确写未测。
 ```
 
 ## 13. 进度记录
+
+当前授权以 §1、§11 的最新记录为准；以下逐次同意与等待同意的记录是当时事实，不再作为后续常规烧录的重复授权要求。
 
 - [x] 阅读双方架构、目标实际代码/依赖/硬件和源模型路由；确认本次源版本。
 - [x] 用户确认 Gemini 可以代替小智；计划改为单一助手替换。
@@ -307,7 +313,9 @@ Key 已获准复用 ~/.cardputer/gemini_api_key、gemini_api_key_backup、gemini
 - [x] 用户本次明确同意后备份并只写 app0，写入与回读校验通过（2026-12-21 18:27～18:31，见 13.6）。
 - [x] USB 写入三 Key，GCHK 三槽均 MATCH（2026-12-21，见 13.7）。
 - [x] 用户追加：Gemini 打开 Music 并搜索指定歌曲（open_app `query`）；代码、离线检查、构建与镜像检查完成，待烧录（见 13.7）。
-- [ ] 烧录搜歌版本（须用户本次同意）与少量用户手动验收（未测）。
+- [x] 用户本次同意后烧录搜歌版本，app0 回读一致、otadata 未变，自检 10 PASS / 4 WARN / 0 FAIL（见 13.9）。
+- [x] 搜歌版本升级后三槽 GCHK 均 MATCH（见 13.9）。
+- [ ] 少量用户手动真机功能验收（未测）。
 
 ### 13.1 P0 基线（2026-12-21）
 
@@ -366,14 +374,15 @@ Key 已获准复用 ~/.cardputer/gemini_api_key、gemini_api_key_backup、gemini
 | 调试入口/小智镜像检查 | 无 `TEST:`/test_console/注入入口；无 xiaozhi/xz_cfg/激活/绑定字符串；证书包已嵌入；配置协议字符串（GKEY/GCHK/GEMINI:*）按设计存在 |
 | `pio test -e native` | 通过：52/52（既有 companion/Racer/Starship 回归，env:native 仍为 C++11） |
 
-### 13.4 未测（需要真机，当前全部未测）
+### 13.4 真机待验收项目（用户反馈与已知问题见 §13.10）
 
-真实 TLS 握手与 Live 会话；连接时内部堆余量（BLE + WiFi 同开）；`[gemini] runtime N bytes` 实际大小；efontCN_14 实测字宽；
+真实 TLS 握手与 Live 会话、运行体大小、字体字宽与一次播放后重进 Gemini 的内部堆已有串口证据（见 §13.12）；长期稳定性与更广泛共存场景未测。
 录音/播放音质与重采样听感；扬声器→麦克风串音；触屏命中精度（按钮、键盘 24×32 键、滑动滚动）；BOOT/KEY 映射；
 BLE 控制器按住 space、input.text 分段与断连取消；扫描 WiFi 时对话/BLE 是否受影响；open_app 切到各应用；Gemini 退出后
 Radio/Music 能否再次正常获取音频；亮度/音量工具与 Settings 页显示一致；设置页显示的 Key 状态（三 Key 写入与 GCHK 已通过，见 13.7）；配置清除确认流程；
 写入 Key、打开 Gemini 后 `xz_cfg` 与其他命名空间是否仍保持不变（烧录本身已核对不变，见 13.6）；
-语音/文字让 Gemini 打开 Music 搜歌：模型是否带 `query`、搜索结果与 10 秒后自动播放、中文搜索词在 Music 画面（ASCII 字体）上的显示。
+语音/文字让 Gemini 打开 Music 搜歌：用户已反馈歌曲播放成功；模型是否带 `query`、具体搜索结果与 10 秒计时、返回取消、中文搜索词显示未单独确认（未测）。
+用户已反馈播放后重进 Gemini 内存不足、语音调暗亮度不支持，属于已发现问题，不能列作通过；修复后的上述行为未测。
 
 ### 13.5 设备只读核对（2026-12-21，未写入）
 
@@ -408,7 +417,8 @@ Radio/Music 能否再次正常获取音频；亮度/音量工具与 Settings 页
     该行留在板子 USB 接收缓冲，页面打开后才被解析保存，`SAVED` 发向已关闭的端口。
   - `--verify`：主 Key MATCH、备用 1/2 EMPTY；随后 `--backup`、`--backup2` 各一次均 saved；最终 `--verify` 三槽均 MATCH。
   - 改进：脚本在发送任何 Key/模型前先发全零 `GCHK` 探测，3 s 内无回复就退出并说明“未发送任何内容”。离线测试覆盖
-    “页面未开时只发出探测”。写 Key 后的 NVS 尚未回读（下次获准烧录前的备份步骤中按名称比较，预期只新增 `ecp_gemini`）。
+    “页面未开时只发出探测”。写 Key 后的 NVS 未回读；用户后续明确要求不再将 NVS 读出保存为文件，
+    后续升级改用设置页 `--verify` 确认三槽 MATCH，其他命名空间的写 Key 后比对未测。
 - Music 搜歌（用户要求“比如打开 music 搜索某歌曲，我希望也能实现”）：
   - `open_app` 新增可选 `query`，只对 Music 有效（其他应用带非空 query → `invalid_args/query_only_for_music`；非字符串或非 UTF-8 → `bad_query`；
     空串视为不搜索）。清洗：控制字符与连续空白合为一个空格、去首尾空白、只保留完整 UTF-8 字符，最多 31 B（Music 搜索框容量）。
@@ -422,5 +432,131 @@ Radio/Music 能否再次正常获取音频；亮度/音量工具与 Settings 页
   - 镜像 `C:\Users\tj169\esp32-lcd154-images\gemini-0.24.0-music-cdd41e19\`：firmware.bin 1,992,576 B（0x1E6780），
     sha256 cdd41e198dfd99a21b173789f4ddd09d7de845c68d496121e32466e480ef1bd2；分区表与上次相同；三 Key 扫描 PASS；
     无调试入口/小智字符串。尚未烧录。
+
+### 13.8 继续移植与搜歌版本交付准备（2026-12-21）
+
+- 已重读 AGENTS.md、CLAUDE.md 和本计划（重点 §8、§9、§11、§13.4～§13.7）。
+  当前分支 `feat/gemini-agent`，HEAD `227bbf9`，开始检查时工作区干净；本次未提交、未推送。
+  只读核对源项目 `../cardputer-adv`：分支 `feat/gemini-agent`、HEAD `4cbdf7c`、工作区干净。
+- 离线复核：`make -C tests/gemini test` 通过，core 333,530 项、link 2,506 项（link 计数随线程时序略变）；
+  `python -B tests/gemini/test_provision_key.py` 14 项通过；`pio test -e native` 52/52 通过。
+  `pio run -e touch_lcd_154` 增量构建成功（32.10 s）：RAM 102,760 B、Flash 1,992,205 B；本次未重新 clean 构建，
+  先前完整构建证据见 §13.3、§13.7。
+- 仓库外 Music 镜像仍为 1,992,576 B，sha256
+  `cdd41e198dfd99a21b173789f4ddd09d7de845c68d496121e32466e480ef1bd2`；
+  与当前 `.pio/build/touch_lcd_154/firmware.bin` 哈希一致，分区表也一致。
+  仓库外 firmware.bin、firmware.elf、partitions.bin 三 Key 扫描 PASS；本次检查/测试日志先落盘，扫描 PASS 后查看。
+- 待烧录流程：取得用户本次明确同意；用 esptool 重新核对 COM10 MAC `28:84:85:56:EC:38`、实际分区表和 otadata 的 app0 指向；
+  只写 `0x10000` 的 Music firmware.bin；回读应用与镜像比对、回读 otadata 与写前比对；不导出 NVS，不触碰 COM19。
+  开机后请用户停在 Gemini 设置页并关闭串口监视器，再运行 `--verify`。
+- 手动验收未测：默认固定 4 Live，一次打开 Gemini 算一次连接，最多两次握手；首轮一段会话依次说
+  “你好”“屏幕暗一点”“音量调到 50”“帮我放 Coldplay 的 Yellow”。遇额度不足或 429 立即停止，不重试。
+  检查 Music 搜索结果、10 秒后自动播放、返回取消、Gemini 退出后 Music/Radio 出声，以及触屏/BOOT/KEY/BLE 输入。
+  取消与自动播放须分别观察，不为补齐验收自行重新连接 Gemini。
+- 本次设备核对、Music 镜像烧录、烧录后回读、GCHK 和真机功能验收均未测，等待本次明确烧录同意。
+
+### 13.9 Music 镜像烧录与回读（2026-12-21 19:07～19:09）
+
+- 用户本次明确回复“同意”，授权延续上轮提出的 COM10/app0 Music 镜像烧录与回读方案。
+  串口枚举 COM10 = USB 303A:1001，序列号 `28:84:85:56:EC:38`；esptool v4.11.0 核对 MAC 相同、ESP32-S3 rev v0.2、16 MB flash。
+- 从 `0x8000` 读取 3,072 B 分区表，与 Music 镜像目录 partitions.bin 逐字节一致；
+  nvs `0x9000/0x5000`、otadata `0xE000/0x2000`、app0 `0x10000/0x640000`。
+  otadata 条目 0 seq=1、CRC 有效，条目 1 无效，确认启动 app0；镜像大小/哈希及分区容量检查通过。
+- 执行 `write_flash 0x10000`，只写 Music firmware.bin（1,992,576 B，sha256 `cdd41e198dfd99a21b173789f4ddd09d7de845c68d496121e32466e480ef1bd2`）；
+  esptool 返回成功和 `Hash of data verified`。未运行 pio upload 或整片擦除，未写 bootloader、分区表、otadata；未导出或擦除 NVS，未触碰 COM19。
+- 回读 app0 前 `0x1E6780` B，与原镜像逐字节一致；otadata 8,192 B 与写前逐字节一致。
+  回读后被动收集约 12 s 串口，捕获自检汇总 `10 PASS / 4 WARN / 0 FAIL` 及 `launcher active`；早期完整启动日志未捕获，屏幕未测。
+- 证据目录（仓库外）：`C:\Users\tj169\esp32-lcd154-images\verify-music-20261221-190732\`，
+  含写前 MAC/flash/分区/otadata 日志与二进制、写入日志、app0/otadata 回读和比对结果、串口记录；不含 NVS 导出。
+  所有命令输出先落盘，经 `check_no_keys.py` PASS 后查看；启动串口也已扫描 PASS。
+- 升级后 GCHK：用户确认已停在 Gemini 设置页、其他串口监视器已关闭后，执行一次
+  `python -B tools/gemini/provision_key.py COM10 --verify`，main key、backup 1、backup 2 全部 MATCH；退出码 0，输出 Key 扫描 PASS。
+  仅发送摘要，未重写 Key，未导出 NVS；不将此结果当作其他命名空间未变的证明。
+- 后续未测：§13.4 中的真实 Live、亮度/音量工具、Music 搜歌/10 秒自动播放/取消、音频恢复、触屏/BOOT/KEY/BLE 均未测。
+  已提醒一次打开 Gemini 算一次连接，遇额度不足或 429 立即停止，不重试。
+  设置页会让会话休眠；返回聊天页不会自动连接，手动按住“说话”会发起新的连接，须计入实际连接次数，不反复进出设置/重新连接。
+
+### 13.10 首轮用户反馈与内存/背光修复（2026-12-21）
+
+- 用户反馈：“我播放歌曲成功，但之后再打开gemini，提示内存不足，请重启后直接打开Gemini。我让调暗屏幕亮度，也提示不支持。”
+  记录为歌曲播放成功、重进 Gemini 失败、亮度工具失败；未将未反馈的问候/音量/10 秒计时/取消/输入等项目写为通过。
+- 已发现的背光缺陷：`bsp_display_init()` 原先仅调用 GPIO `bsp_backlight(true)`，但
+  `bsp_display_get_brightness()` 在首次 PWM 设置前返回 -1；`BoardDevice::readSetting()` 因此返回 false，
+  工具分发器返回 `unsupported/no_driver`。显示初始化改为清屏后通过 `bsp_display_set_brightness(100)` 点亮，
+  使开机即具备与 Settings/Gemini 相同的 PWM 读写路径；不修改 NVS。
+- 内存相关静态证据：进入任何 companion 页面原先会预建诊断、搜歌、电台及 MP3 worker；
+  播放停止只释放音频所有权，MP3/AAC 解码实例和任务栈仍保留。MP3 两个栈共 12,288 B，AAC 两个栈共 20,480 B，
+  另有 decoder 内存，可能导致重进 Gemini 的 TLS 内部堆门槛不满足。
+  一次 3 s 被动串口读取未收到可用失败日志，实际失败时 free/largest 数值未测，不声称已经证明唯一根因。
+- 修复：companion 服务/解码器按实际请求启动；新增 MP3/AAC idle release。
+  进入 Gemini 前先发停止请求，最多等待 10 s；只在无 owner、无待处理播放、source 已归还且 feeder 空闲时请求 worker 退出，
+  两个 worker 各自在无锁的空闲点挂起后才删除任务并释放 decoder/ring；下次播放按需重建。
+  释放前后记录内存数字；保留 TLS 的 52 KB 总空闲/17 KB 最大块门槛，未降低校验或增加真实 API 重试。
+- 用户要求避免冗余测试：本次只进行修复相关的代码检查、正常固件 clean 构建与镜像扫描；没有追加真实 API 复现或循环测试。
+  新修复尚未烧录，背光实际调暗、Music→Gemini 内存恢复、重建播放器后的声音均未测。
+- 验证结果：`pio run -e touch_lcd_154 -t clean` 后 `pio run -e touch_lcd_154` 成功（143.26 s），
+  RAM 102,776 B、Flash 1,993,269 B；ELF 检查确认背光 setter/getter 与两个 idle release 均链接强实现。
+  可信根证书包在镜像内，无 `TEST:`/test_console/xiaozhi/xz_cfg 标记；镜像四文件与修复相关源码三 Key 扫描 PASS，检查日志扫描 PASS。
+- 待烧修复镜像：`C:\Users\tj169\esp32-lcd154-images\gemini-0.24.0-memory-brightness-f2938938\firmware.bin`，
+  1,993,632 B，sha256 `f29389380a2b69dde164914cbfe93004221ee40b5ff60afd9126075d7e887fcb`，附 ELF、分区表、bootloader 与 SHA256SUMS。
+  只写 COM10 的 app0 `0x10000`，目录中的其他二进制不写；用户已同意烧录本修复版，并授权后续常规烧录不再逐次询问。
+  每次仍重新核对 MAC/实际分区/otadata。
+  当前代码与文档未提交、未推送；没有重复未改动核心/native/配置脚本的全套测试。
+
+### 13.11 内存/背光修复版烧录（2026-12-21 19:22～19:25）
+
+- 用户回复“同意，并且要求以后都不再单独要求授权”：本次修复版烧录获准，后续本项目常规烧录不再逐次询问；
+  §1、§11、§12 已同步最新授权。设备/实际分区核对、只写 app0、保留 NVS、不碰 COM19、未经要求不提交/推送等边界继续执行。
+- 写前核对：COM10 = USB 303A:1001、MAC `28:84:85:56:EC:38`，ESP32-S3 rev v0.2、flash 16 MB；
+  从 `0x8000` 读取 3,072 B 分区表，与修复镜像 partitions.bin 逐字节一致；
+  nvs `0x9000/0x5000`、otadata `0xE000/0x2000`、app0 `0x10000/0x640000`；otadata 有效条目 seq=1，指向 app0。
+- 只写 `0x10000`，镜像 1,993,632 B（`0x1E6BA0`），sha256
+  `f29389380a2b69dde164914cbfe93004221ee40b5ff60afd9126075d7e887fcb`；esptool 退出码 0，`Hash of data verified`。
+  未写 bootloader/分区表/otadata，未整片擦除，未读取或导出 NVS；未重写三 Key。
+- 回读 app0 前 1,993,632 B，与修复镜像逐字节一致；otadata 8,192 B 与写前逐字节一致。
+  被动启动串口捕获自检 `10 PASS / 4 WARN / 0 FAIL` 与 `launcher active`；硬件音质/屏幕需用户确认，不据此宣布功能修复已通过。
+- 证据目录（仓库外）：`C:\Users\tj169\esp32-lcd154-images\verify-memory-brightness-20261221-192244\`，
+  包含写前设备/分区/otadata、写入、回读比对和启动串口；所有查看过的命令输出与启动串口已扫描 Key 为 PASS，不含 NVS 导出。
+- 当前回归未测：语音调暗实际生效、播放后重进 Gemini 的内部 free/largest 与就绪状态、再次播放是否正常；本修复版 GCHK 未测。
+  已请用户仅复核“调暗亮度→播放歌曲→退出 Music 重进 Gemini”路径；两次手动连接，每次最多两次握手，遇 quota/429 停止。
+  额外启动最多 180 s 的被动串口采集以记录用户手测状态/内存数字，不发送对话，不自动复现或重试。
+
+### 13.12 亮度回归失败定位与 PWM 同步修复（2026-12-21）
+
+- 用户反馈说“屏幕暗一点”仍被回复“屏幕亮度暂时无法调整”。此前 f2938938 仅修复开机 PWM 初始化，未覆盖写后即时读回的时序。
+- 180 s 被动采集已结束，串口已关闭；`manual-serial.log` 与采集结果先扫描 Key 为 PASS 后查看。
+  位于 §13.11 的仓库外证据目录。日志记录工具 `driver_error/readback_mismatch` 多次，不是未调用工具或 `unsupported/no_driver`。
+  一次 `at_limit/already_maximum` 和其他 `ok` 也被捕获；日志不含用户语音/搜索词，不能自行归属未确认的具体指令。
+- 同一记录中的内存修复证据：Music/AAC 停止后，进入 Gemini 前内部堆 free=109,268 B，回收 AAC idle workers 后 free=126,364 B；
+  本次观察差值 17,096 B，不能直接当作完整任务栈释放量。之后 TLS 连接成功、handshakes=1、phase=ready，
+  内部堆 free=57,304 B、largest=42,996 B；随后完成工具回合。可确认这一次 Music→Gemini 重进成功，更多循环与再次进入 Music 未测。
+  实际 runtime 7,424 B，字体字宽 7/14 px；录音/回复音频有时序与零 underrun 记录，音质听感仍需用户确认。
+- 本机 Arduino 2.0.17 `esp32-hal-ledc.c` 显示 `ledcWrite()` 调用 set_duty/update_duty，`ledcRead()` 调用 get_duty；
+  随 SDK 的 `driver/ledc.h` 明确指出新值下一 PWM 周期才生效，同周期读回会拿到旧值。
+  已在板级 setter 写后等待真实 duty 匹配，5 kHz 下每 20 us 读取一次，上限 1 ms；100% 按 Arduino 约定以 duty=256 核对。
+  不把请求值当读回值，不屏蔽真实不匹配；日志只记 target/duty/read 数字。另检查 LEDC 初始化失败、限定百分比不超过 100。
+- 针对性回归 `make -C tests/gemini backlight-test` 通过：直接编译生产 `board.cpp`，模拟 SDK 定义的下一周期更新，
+  覆盖全百分比/周期相位、满亮度、初始化失败、占空比不更新的有界失败；去掉同步等待的负对照确实失败。
+  已加入主机测试默认入口，本轮没有重复运行未改动的核心/native/配置脚本全套测试，没有自动真实 API 测试。
+- 新背光同步修复 clean 构建成功（143.61 s），RAM 102,776 B、Flash 1,993,381 B；
+  正常镜像/可信根证书包/分区容量检查 PASS，镜像四文件及修复/回归源码三 Key 扫描 PASS。
+  镜像目录 `C:\Users\tj169\esp32-lcd154-images\gemini-0.24.0-backlight-latch-28cefd55\`，firmware.bin 1,993,744 B（`0x1E6C10`），
+  sha256 `28cefd558ffa5381e2a5eb2aa46fcf8019bb0369ea0e40f0d7da539415f6b4db`。
+  已按 §11 的现有授权重新核对设备后仅更新 app0，未重复询问授权，见 §13.13；修复后的实际调暗效果未测。
+
+### 13.13 背光 PWM 同步修复版烧录（2026-12-21 19:33～19:35）
+
+- 按用户的持续授权执行：COM10 的 USB 303A:1001、序列号/MAC `28:84:85:56:EC:38`、16 MB flash 核对通过；
+  设备 `0x8000` 分区表与新镜像目录 partitions.bin 逐字节一致，NVS/otadata/app0 地址与大小不变，otadata 有效 seq=1 指向 app0。
+- `write_flash 0x10000` 只写 28cefd55 firmware.bin，1,993,744 B，esptool 退出码 0、哈希校验通过；
+  回读全部 1,993,744 B 与原镜像逐字节一致，otadata 8,192 B 与写前一致。
+  未写 bootloader/分区表/otadata，未整片擦除，未读取或导出 NVS，未重写 Key，未触碰 COM19。
+- 启动串口汇总 `10 PASS / 4 WARN / 0 FAIL`，launcher active；仅此不能作为语音调暗成功的证据。
+  写前/写入/回读/启动证据在仓库外 `C:\Users\tj169\esp32-lcd154-images\verify-backlight-latch-20261221-193331\`，查看前扫描 Key 均 PASS。
+- 实际调暗效果、本镜像 GCHK、其他尚未完成的真机项目仍未测；准备仅请用户说一次“屏幕暗一点”，观察亮度和工具结果。
+  已开启最多 180 s 的被动串口采集，记录 target/duty/read 与工具状态，不发送对话、不自动重试。
+- 用户补充确认：“播放歌曲后退出 Music，再打开 Gemini，没有问题”。该路径记录为用户验收通过，
+  与 §13.12 已捕获的 f2938938 重进 Ready 证据一致；不要求用户重复该项测试，也不将该补充反馈计为新增 API 连接。
+  新版亮度调节仍等待单独反馈。
 
 开发启动后在此记录结果，不把本次计划调查改写成已完成移植。

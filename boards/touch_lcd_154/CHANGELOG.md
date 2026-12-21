@@ -2,6 +2,25 @@
 
 ## Gemini Agent replaces XiaoZhi (board version 0.24.0) — 2026-12-21
 
+用户首轮反馈：歌曲播放成功；播放后重进 Gemini 报内存不足，语音调暗屏幕提示不支持。
+修复开机背光仅走 GPIO、亮度读回未初始化的问题；进入 Gemini 前安全回收空闲 MP3/AAC
+解码器和任务栈，后续播放时按需重建；companion 后台服务改为按实际请求启动。
+TLS 内存门槛及凭据/连接规则保持原值。修复版 clean 构建通过（RAM 102,776 B、Flash
+1,993,269 B），镜像 f2938938…（1,993,632 B）Key 扫描与正常镜像检查 PASS。
+2026-12-21 19:22～19:25 已将修复版仅写入 COM10/app0，写前设备/实际分区核对通过，
+回读 1,993,632 B 与镜像一致，otadata 未变，自检 10 PASS / 4 WARN / 0 FAIL；未导出 NVS。
+修复后的功能回归未测，等待用户手动反馈，详见移植计划 §13.10～§13.11。
+
+后续串口确认一次 Music→Gemini 回到 Ready（一次握手）；亮度工具仍返回
+`driver_error/readback_mismatch`。按本机 SDK 的 PWM 下一周期生效约定，补充写后
+真实占空比同步（上限 1 ms），保留失败检测，增加数字诊断。
+直接编译生产板级驱动的延迟生效/满亮度/失败回归通过，去掉等待的负对照失败。
+背光同步版 28cefd55… clean 构建成功（RAM 102,776 B、Flash 1,993,381 B），
+Key/正常镜像检查 PASS；已核对设备后只写 COM10/app0，1,993,744 B 回读一致，
+otadata 未变，自检 10 PASS / 4 WARN / 0 FAIL。实际调暗仍未测，待用户确认（§13.12～§13.13）。
+用户随后补充确认：播放歌曲后退出 Music、重新打开 Gemini 没有问题；该路径验收通过，
+与此前一次重进 Ready 的串口证据一致。新版实际调暗仍待反馈。
+
 The Home entry at index 6 is now Gemini Agent: Gemini Live voice and text
 chat with subtitles, brightness/volume/status/orientation/records/app/WiFi-scan
 tools, three API key slots with project-grouped cooldowns, at most two
@@ -45,6 +64,16 @@ upgrade failures.
   then stored over USB and each reported MATCH by `GCHK`.
 - Not yet run on hardware: Gemini sessions, the tools, Music search and
   everything else in the plan's §13.4.
+- 2026-12-21 继续移植复核：core 333,530、link 2,506（计数随线程时序略变）、
+  配置脚本 14 项、native 52/52 通过；设备环境增量构建成功，RAM/Flash 与上次一致。
+  Music 镜像哈希仍为 cdd41e19…，三 Key 扫描 PASS；本轮烧录和真机验收未测。
+  三 Key 写入后不再导出 NVS；后续升级以设置页 GCHK 核对三槽，其他命名空间比对未测。
+- 2026-12-21 19:07～19:09，用户本次同意后将 Music 镜像 cdd41e19…
+  仅写入 COM10 的 app0 `0x10000`；写前 MAC、16 MB flash、实际分区与活动 app0 核对通过。
+  esptool 校验成功，1,992,576 B 回读与镜像逐字节一致，otadata 8,192 B 未变；
+  启动串口捕获自检 10 PASS / 4 WARN / 0 FAIL 和 launcher active。
+  未导出 NVS；用户确认设置页就绪后执行一次 `--verify`，升级后三槽 GCHK 均 MATCH。
+  Live 会话及 Music 搜歌等功能验收未测（计划 §13.9）。
 
 ## Radio / Music playback plan — Phase A
 
