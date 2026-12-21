@@ -39,6 +39,10 @@ struct Mp3Source {
 // Lazily creates the single decoder worker. Repeated calls are safe.
 bool bsp_mp3_start(void);
 
+// UI task only: cooperatively release idle workers/decoder, polling until
+// true. Active playback is never destroyed. The next play starts them again.
+bool bsp_mp3_release_idle(void);
+
 // Playback requests are non-blocking. The owner must acquire the shared output
 // through this API; lower-priority requests fail immediately instead of queueing.
 bool bsp_mp3_play(const char* path,

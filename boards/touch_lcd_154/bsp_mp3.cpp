@@ -8,6 +8,7 @@
 
 #include "audio.h"
 #include "audio_owner.h"
+#include "decoder_shutdown.h"
 #include "libhelix/mp3dec.h"
 #include "sdcard.h"
 #include "spsc_byte_ring.h"
@@ -28,6 +29,7 @@ constexpr uint32_t FEED_IDLE_DELAY_MS = 2;
 HMP3Decoder s_decoder = nullptr;
 TaskHandle_t s_task = nullptr;
 TaskHandle_t s_feed_task = nullptr;
+DecoderShutdown s_shutdown;
 SpscByteRing s_ring;
 uint8_t* s_ring_buf = nullptr;
 // Written only by the feeder task, read only by the decode task.
@@ -138,6 +140,7 @@ void feed_task_entry(void*)
     for (;;) {
         Mp3Source* source = s_feed_source.load(std::memory_order_acquire);
         if (!source) {
+            s_shutdown.park_if_requested(true);
             s_feed_idle.store(true, std::memory_order_release);
             vTaskDelay(pdMS_TO_TICKS(5));
             continue;
@@ -351,6 +354,7 @@ void task_entry(void*)
     for (;;) {
         const uint32_t requested = s_play_seq.load(std::memory_order_acquire);
         if (requested == s_done_seq.load(std::memory_order_acquire)) {
+            s_shutdown.park_if_requested(false);
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
@@ -429,7 +433,7 @@ bool request_play(const char* path, Mp3Source* source, core::AudioOwner owner)
 
 bool bsp_mp3_start(void)
 {
-    if (s_task) return true;
+    if (s_task) return !s_shutdown.requested();
     if (!bsp_audio_owner_mutex()) {
         Serial.println("[mp3] shared audio-owner mutex unavailable");
         return false;
@@ -477,6 +481,33 @@ bool bsp_mp3_start(void)
         return false;
     }
     s_task = task;
+    return true;
+}
+
+bool bsp_mp3_release_idle(void)
+{
+    if (!s_task) return true;
+    if (s_owner.load(std::memory_order_acquire) != core::AudioOwner::NONE ||
+        s_play_seq.load(std::memory_order_acquire) != s_done_seq.load(std::memory_order_acquire) ||
+        s_feed_source.load(std::memory_order_acquire) != nullptr ||
+        !s_feed_idle.load(std::memory_order_acquire)) return false;
+    s_shutdown.request();
+    if (!s_shutdown.parked(s_task, s_feed_task)) return false;
+    vTaskDelete(s_task);
+    vTaskDelete(s_feed_task);
+    s_task = nullptr;
+    s_feed_task = nullptr;
+    MP3FreeDecoder(s_decoder);
+    s_decoder = nullptr;
+    s_ring.init(nullptr, 0);
+    heap_caps_free(s_ring_buf);
+    s_ring_buf = nullptr;
+    s_requested_source = nullptr;
+    s_requested_owner = core::AudioOwner::NONE;
+    s_resume_owner.store(core::AudioOwner::NONE, std::memory_order_release);
+    s_state.store(Mp3State::IDLE, std::memory_order_release);
+    s_shutdown.reset();
+    Serial.println("[mp3] idle workers released");
     return true;
 }
 

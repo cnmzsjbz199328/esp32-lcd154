@@ -31,12 +31,8 @@ public:
         if (!m_started) {
             m_canvas.begin();
             load_reminders_once();
-            m_diag.begin();
-            m_music.begin();
-            m_radio.begin();
-            if (!bsp_mp3_start()) {
-                Serial.println("[companion/mp3] decoder worker unavailable");
-            }
+            // Services and decoders start on their first actual request.
+            // Visiting a companion page must not reserve every worker stack.
             m_started = true;
         }
         m_router.switchApp(app);

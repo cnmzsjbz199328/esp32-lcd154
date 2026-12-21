@@ -28,6 +28,8 @@
 #include <string>
 
 #include "display.h"
+#include "bsp_aac.h"
+#include "bsp_mp3.h"
 #include "ecosystem_ble.h"
 #include "gemini/chat_draft.h"
 #include "gemini/conversation.h"
@@ -1595,6 +1597,25 @@ bool gemini_app_enter(void)
 {
     if (s_runtime) return true;
     logMemory("before open");
+    // Companion's stop is asynchronous. Wait for source/TLS teardown, then
+    // return idle decoder buffers and internal task stacks before allocating
+    // the Gemini runtime or TLS. Workers park outside locks before deletion.
+    const core::AudioOwner mp3_owner = bsp_mp3_owner();
+    const core::AudioOwner aac_owner = bsp_aac_owner();
+    if (mp3_owner != core::AudioOwner::NONE) bsp_mp3_stop(mp3_owner);
+    if (aac_owner != core::AudioOwner::NONE) bsp_aac_stop(aac_owner);
+    const uint32_t started = millis();
+    for (;;) {
+        const bool mp3_released = bsp_mp3_release_idle();
+        const bool aac_released = bsp_aac_release_idle();
+        if (mp3_released && aac_released) break;
+        if (millis() - started >= 10000) {
+            Serial.println("[gemini] player release timed out");
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    logMemory("players released");
     // Internal RAM: the runtime holds atomics, which must not live in PSRAM on
     // the ESP32-S3; its large buffers are in PSRAM.
     void* memory = heap_caps_malloc(sizeof(Runtime), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
