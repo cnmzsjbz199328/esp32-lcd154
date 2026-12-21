@@ -1,4 +1,5 @@
 #include "display.h"
+#include "bsp.h"
 
 void bsp_backlight(bool on);
 
@@ -10,7 +11,9 @@ void bsp_display_init(uint8_t rotation)
     lcd.setRotation(rotation);
     lcd.fillScreen(TFT_BLACK);
     /* 先清屏再开背光：ST7789 上电 GRAM 是随机的，先亮会闪一屏雪花 */
-    bsp_backlight(true);
+    // Start the same PWM path used by Settings and Gemini. A GPIO-only boot
+    // left the brightness getter unavailable until the first manual change.
+    bsp_display_set_brightness(100);
 }
 
 void bsp_display_calibration_pattern(void)

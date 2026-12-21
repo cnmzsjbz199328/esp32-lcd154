@@ -11,9 +11,16 @@ ifeq ($(OS),Windows_NT)
 EXE = .exe
 endif
 
-test: gemini_core_tests$(EXE) gemini_link_tests$(EXE)
+test: gemini_core_tests$(EXE) gemini_link_tests$(EXE) backlight_tests$(EXE)
 	./gemini_core_tests$(EXE)
 	./gemini_link_tests$(EXE)
+	./backlight_tests$(EXE)
+
+backlight-test: backlight_tests$(EXE)
+	./backlight_tests$(EXE)
+
+backlight_tests$(EXE): test_backlight.cpp backlight_stubs/Arduino.h ../../boards/touch_lcd_154/board.cpp
+	$(CXX) $(CXXFLAGS) -Ibacklight_stubs -I../../lib/bsp_api -I../../boards/touch_lcd_154 test_backlight.cpp ../../boards/touch_lcd_154/board.cpp -o $@
 
 gemini_core_tests$(EXE): test_core.cpp os_std.cpp $(CORE) $(HEADERS)
 	$(CXX) $(CXXFLAGS) -I$(CORE_DIR) test_core.cpp os_std.cpp $(CORE) -o $@ $(LIBS) -lpthread
@@ -22,6 +29,6 @@ gemini_link_tests$(EXE): test_link.cpp os_std.cpp $(CORE) $(HEADERS)
 	$(CXX) $(CXXFLAGS) -I$(CORE_DIR) test_link.cpp os_std.cpp $(CORE) -o $@ $(LIBS) -lpthread
 
 clean:
-	rm -f gemini_core_tests gemini_core_tests.exe gemini_link_tests gemini_link_tests.exe
+	rm -f gemini_core_tests gemini_core_tests.exe gemini_link_tests gemini_link_tests.exe backlight_tests backlight_tests.exe
 
-.PHONY: test clean
+.PHONY: test backlight-test clean

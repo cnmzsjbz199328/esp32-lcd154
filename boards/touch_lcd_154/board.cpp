@@ -37,13 +37,25 @@ void bsp_display_set_brightness(uint8_t brightness)
 {
     static bool ledc_inited = false;
     if (!ledc_inited) {
-        ledcSetup(0, 5000, 8);
+        if (ledcSetup(0, 5000, 8) == 0) return;
         ledcAttachPin(BSP_PIN_LCD_BL, 0);
         ledc_inited = true;
     }
+    if (brightness > 100) brightness = 100;
     uint32_t duty = (uint32_t)brightness * 255 / 100;
     ledcWrite(0, duty);
+    // IDF 4.4 ledc_get_duty() reports the current PWM cycle. The new duty
+    // latches on the next cycle (200 us at 5 kHz), so immediate tool readback
+    // otherwise compares the target with the previous brightness. Arduino
+    // also maps 255 to 256 for fully on. Keep real readback, bounded to 1 ms.
+    const uint32_t expected = duty == 255 ? 256 : duty;
+    const uint32_t started = micros();
+    while (ledcRead(0) != expected && (uint32_t)(micros() - started) < 1000) {
+        delayMicroseconds(20);
+    }
     s_brightness_set = true;
+    Serial.printf("[backlight] target %u duty %u read %u\n",
+                  (unsigned)brightness, (unsigned)expected, (unsigned)ledcRead(0));
 }
 
 int bsp_display_get_brightness(void)
