@@ -1,5 +1,6 @@
 #pragma once
 
+#include "net/chunked_decoder.h"
 #include "net/http_stream.h"
 
 #if defined(ARDUINO)
@@ -30,6 +31,9 @@ public:
     // HTTPClient error (e.g. -1 = connection or TLS handshake failed), or 0
     // if no request was made.
     int lastStatus() const { return m_status; }
+    // The response came with "Transfer-Encoding: chunked"; read() returns
+    // the payload with the chunk framing removed.
+    bool chunked() const { return m_chunked; }
 
 private:
 #if defined(ARDUINO)
@@ -48,6 +52,8 @@ private:
     std::unique_ptr<HTTPClient> m_http;
 #endif
     bool m_open{false};
+    bool m_chunked{false};
+    ChunkedDecoder m_chunk;
     HttpResult m_result{HttpResult::CONNECT_FAILED};
     int m_status{0};
     uint32_t m_content_length{0};

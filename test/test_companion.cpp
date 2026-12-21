@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 #include "apps/app_router.h"
 #include "apps/net_diag/app_net_diag.h"
@@ -13,6 +14,7 @@
 #include "core/reminder.h"
 #include "core/time_manager.h"
 #include "ecosystem_protocol.h"
+#include "net/chunked_decoder.h"
 #include "net/json_scan.h"
 #include "net/http_stream.h"
 #include "render/gfx_canvas.h"
@@ -477,6 +479,87 @@ void test_es8311_volume_never_exceeds_0db_and_round_trips() {
     TEST_ASSERT_EQUAL_INT(1, es8311_volume::percent_for_reg(0x01));
 }
 
+// Feeds `framed` to a fresh decoder in two reads split at `cut` and returns
+// the payload it hands back. `decoder` is left in its final state.
+std::string dechunk_split(net::ChunkedDecoder& decoder, const std::string& framed, size_t cut)
+{
+    decoder.reset();
+    std::string payload;
+    const size_t pieces[2][2] = {{0, cut}, {cut, framed.size()}};
+    for (const auto& piece : pieces) {
+        std::string scratch = framed.substr(piece[0], piece[1] - piece[0]);
+        uint8_t* bytes = reinterpret_cast<uint8_t*>(&scratch[0]);
+        const size_t n = decoder.decode(bytes, scratch.size());
+        payload.append(scratch, 0, n);
+    }
+    return payload;
+}
+
+// FIP and BBC World Service answer HTTP/1.1 with chunked framing; its size
+// lines reached the MP3 decoder and crackled 4-5 times a second.
+void test_chunked_decoder_strips_framing_at_every_split_point()
+{
+    std::string payload;
+    for (int i = 0; i < 300; ++i) {
+        // MP3-like bytes, including sync words and CR/LF inside the payload.
+        static const unsigned char kPattern[] = {0xFF, 0xFB, '\r', '\n', '0', ';', 0x00, 0x90};
+        payload.push_back(static_cast<char>(kPattern[(i * 7) % sizeof(kPattern)] ^ (i & 0x10)));
+    }
+    std::string framed = "a\r\n" + payload.substr(0, 10) + "\r\n";
+    framed += "1F;name=\"x\"\r\n" + payload.substr(10, 31) + "\r\n";
+    framed += "103 \r\n" + payload.substr(41) + "\r\n";  // padding before CRLF
+    framed += "0\r\nX-Trailer: 1\r\n\r\nNOT PAYLOAD";
+
+    net::ChunkedDecoder decoder;
+    for (size_t cut = 0; cut <= framed.size(); ++cut) {
+        const std::string out = dechunk_split(decoder, framed, cut);
+        TEST_ASSERT_EQUAL_UINT32(payload.size(), out.size());
+        TEST_ASSERT_TRUE(out == payload);
+        TEST_ASSERT_TRUE(decoder.done());
+        TEST_ASSERT_FALSE(decoder.failed());
+    }
+
+    // The shape FIP sends (4096 B chunks), read in MSS-sized pieces.
+    std::string fip_payload;
+    std::string fip;
+    for (int chunk = 0; chunk < 3; ++chunk) {
+        const std::string body(4096, static_cast<char>(0xF0 + chunk));
+        fip_payload += body;
+        fip += "1000\r\n" + body + "\r\n";
+    }
+    decoder.reset();
+    std::string out;
+    for (size_t at = 0; at < fip.size(); at += 1436) {
+        std::string scratch = fip.substr(at, 1436);
+        out.append(scratch, 0, decoder.decode(reinterpret_cast<uint8_t*>(&scratch[0]), scratch.size()));
+    }
+    TEST_ASSERT_TRUE(out == fip_payload);
+    TEST_ASSERT_FALSE(decoder.done());  // a live stream never sends the last chunk
+    TEST_ASSERT_FALSE(decoder.failed());
+
+    // Bare LF line ends are tolerated.
+    TEST_ASSERT_TRUE(dechunk_split(decoder, "3\nabc\n0\n\n", 4) == "abc");
+    TEST_ASSERT_TRUE(decoder.done());
+}
+
+void test_chunked_decoder_rejects_malformed_framing()
+{
+    net::ChunkedDecoder decoder;
+    TEST_ASSERT_TRUE(dechunk_split(decoder, "zz\r\nab", 3).empty());
+    TEST_ASSERT_TRUE(decoder.failed());
+    TEST_ASSERT_TRUE(dechunk_split(decoder, "\r\nabc", 1).empty());  // no size digits
+    TEST_ASSERT_TRUE(decoder.failed());
+    TEST_ASSERT_TRUE(dechunk_split(decoder, "123456789\r\n", 5).empty());  // over 32 bits
+    TEST_ASSERT_TRUE(decoder.failed());
+
+    // The payload before the fault is kept; nothing after it is passed on.
+    TEST_ASSERT_TRUE(dechunk_split(decoder, "3\r\nabcX\r\n2\r\nde\r\n", 7) == "abc");
+    TEST_ASSERT_TRUE(decoder.failed());
+    uint8_t more[] = {'2', '\r', '\n', 'd', 'e'};
+    TEST_ASSERT_EQUAL_UINT32(0, decoder.decode(more, sizeof(more)));
+    TEST_ASSERT_FALSE(decoder.done());
+}
+
 } // namespace
 
 void setUp() {}
@@ -490,6 +573,8 @@ int main(int, char**) {
     RUN_TEST(test_weather_parser_accepts_worker_nested_payload);
     RUN_TEST(test_audio_buffer_and_analyzer_are_bounded);
     RUN_TEST(test_es8311_volume_never_exceeds_0db_and_round_trips);
+    RUN_TEST(test_chunked_decoder_strips_framing_at_every_split_point);
+    RUN_TEST(test_chunked_decoder_rejects_malformed_framing);
     RUN_TEST(test_audio_arbiter_rejects_lower_priority_and_reports_tts_resume);
     RUN_TEST(test_companion_key_mapping_matches_touch_intents);
     RUN_TEST(test_reminder_touch_and_key_actions_are_equivalent);

@@ -39,8 +39,8 @@ HttpResult HttpStreamClient::open(const char* url)
     }
     m_http->setConnectTimeout(5000);
     m_http->setTimeout(8000);
-    static const char* kCollectHeaders[] = {"Content-Type"};
-    m_http->collectHeaders(kCollectHeaders, 1);
+    static const char* kCollectHeaders[] = {"Content-Type", "Transfer-Encoding"};
+    m_http->collectHeaders(kCollectHeaders, 2);
     if (!m_transport->begin(*m_http, url)) {
         Serial.printf("[http_stream] begin() rejected %s\n", url);
         release();
@@ -60,6 +60,13 @@ HttpResult HttpStreamClient::open(const char* url)
     strncpy(m_content_type, m_http->header("Content-Type").c_str(),
             sizeof(m_content_type) - 1);
     m_content_type[sizeof(m_content_type) - 1] = '\0';
+    // read() hands out the raw socket, so chunk framing is ours to remove
+    // (see chunked_decoder.h). "chunked" is always the last coding listed.
+    String transfer_encoding = m_http->header("Transfer-Encoding");
+    transfer_encoding.toLowerCase();
+    m_chunked = transfer_encoding.indexOf("chunked") >= 0;
+    m_chunk.reset();
+    if (m_chunked) Serial.println("[http_stream] chunked response; removing the framing");
     m_open = true;
     m_result = HttpResult::OK;
     return m_result;
@@ -84,19 +91,40 @@ size_t HttpStreamClient::read(uint8_t* dst, size_t len)
         release();
         return 0;
     }
-    const size_t avail = static_cast<size_t>(stream->available());
-    if (avail == 0) {
-        if (!stream->connected()) {
+    // A chunked read can be all framing (a size line); keep reading while the
+    // socket has bytes, so that alone does not cost the caller a poll interval.
+    for (;;) {
+        const size_t avail = static_cast<size_t>(stream->available());
+        if (avail == 0) {
+            if (!stream->connected()) {
+                m_open = false;
+                m_result = HttpResult::ENDED;
+                release();
+            }
+            return 0;
+        }
+        const size_t want = avail < len ? avail : len;
+        const int got = stream->read(dst, want);
+        if (got <= 0) return 0;
+        if (!m_chunked) return static_cast<size_t>(got);
+
+        const size_t payload = m_chunk.decode(dst, static_cast<size_t>(got));
+        if (m_chunk.failed()) {
+            // Whatever follows would reach the decoder as audio.
+            Serial.println("[http_stream] malformed chunk framing; stream dropped");
+            m_open = false;
+            m_result = HttpResult::READ_FAILED;
+            release();
+            return payload;
+        }
+        if (m_chunk.done()) {
             m_open = false;
             m_result = HttpResult::ENDED;
             release();
+            return payload;
         }
-        return 0;
+        if (payload > 0) return payload;
     }
-    const size_t want = avail < len ? avail : len;
-    const int got = stream->read(dst, want);
-    if (got <= 0) return 0;
-    return static_cast<size_t>(got);
 #else
     (void)dst;
     (void)len;
