@@ -292,7 +292,7 @@ void RadioApp::renderPlaying(render::GfxCanvas& canvas)
         const int filled = static_cast<int>(percent) * 8 - i * 100;
         if (filled > 0) canvas.fillRect(vp.x(8 + i * 28), vp.y(144), vp.px(25 * (filled > 100 ? 100 : filled) / 100.0f), vp.px(8), core::Color565::CYBER_BLUE);
     }
-    std::snprintf(line, sizeof(line), "BUFFER %u%%  WAITS %lu", percent, static_cast<unsigned long>(m_audio.starves));
+    std::snprintf(line, sizeof(line), "BUFFER %u%%  GAPS %lu", percent, static_cast<unsigned long>(m_audio.starves));
     textFit(canvas, 8, 158, 224, line, core::Color565::TEXT_MUTED);
     textFit(canvas, 8, 176, 224, statusText(), statusColorFor(m_radioMgr.getPlaybackState()));
     if (m_radioMgr.getPlaybackState() == core::RadioPlaybackState::ERROR_STATE) {

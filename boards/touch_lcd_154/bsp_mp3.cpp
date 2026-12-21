@@ -18,12 +18,36 @@ namespace {
 constexpr size_t PCM_MAX_SAMPLES = 1152 * 2;
 constexpr size_t INPUT_SIZE = 4096;
 constexpr size_t REFILL_THRESHOLD = 2048;
-constexpr uint32_t STARVE_WAIT_MS = 10;
-constexpr uint32_t STARVE_LIMIT = 500;
-// Phase 6 step 3: network reads happen on a separate feeder task, off the
-// decode/I2S-write task, so a slow read only drains this buffer instead of
-// stalling PCM output directly. ~1-2s of audio at typical bitrates.
-constexpr size_t RING_BYTES = 32 * 1024;
+// The largest MPEG audio Layer III frame: 144 * 320 kbit/s / 32 kHz plus a
+// padding byte (MPEG-2.5 at 160 kbit/s and 8 kHz comes to the same). While
+// the source can still deliver, a frame is decoded only once this much input
+// is in hand. Helix consumes a frame's header and side info before it finds
+// the rest missing (ERR_MP3_INDATA_UNDERFLOW, libhelix/mp3dec.c), so a short
+// frame used to be dropped and the next one decoded against a bit reservoir
+// that lacked its data: an audible glitch on every underrun.
+constexpr size_t MAX_FRAME_BYTES = 1441;
+// Shorter than this, the end of a finished source cannot hold a frame.
+constexpr size_t TAIL_BYTES = 128;
+constexpr uint32_t WAIT_POLL_MS = 10;
+// While waiting for input, this long without one new byte means the source
+// has stalled. Same budget as the old limit of 500 waits of 10 ms.
+constexpr uint32_t STALL_TIMEOUT_MS = 5000;
+// Network reads happen on a separate feeder task, off the decode/I2S-write
+// task, so a slow read only drains this buffer instead of stalling PCM output
+// directly (Phase 6 step 3). 256 KB is 16 s at 128 kbit/s: room for the burst
+// an Icecast server sends on connect. Over lwIP's fixed 5760 B TCP window a
+// station 100-300 ms away delivers only 1.2-3x real time, so audio the 32 KB
+// ring had no room for stayed on the server and could not be fetched in time
+// when the link stalled.
+constexpr size_t RING_BYTES = 256 * 1024;
+// Playback starts once START_BUFFER_MS of audio is buffered. After running
+// dry it pauses until REBUFFER_MS is buffered, instead of playing each
+// trickle as it lands: one clean gap rather than a run of short ones.
+constexpr uint32_t START_BUFFER_MS = 1500;
+constexpr uint32_t REBUFFER_MS = 3000;
+constexpr uint32_t DEFAULT_KBPS = 128;  // until a frame header says otherwise
+constexpr size_t MIN_BUFFER_BYTES = 4096;  // >= INPUT_SIZE: a full input window
+constexpr size_t MAX_BUFFER_BYTES = RING_BYTES / 2;
 constexpr uint32_t FEED_IDLE_DELAY_MS = 2;
 // The feeder makes a network source's first read(), which opens the stream:
 // for an HTTPS station the whole TLS handshake runs on this stack. 4096 B
@@ -64,7 +88,8 @@ std::atomic<uint32_t> s_frames{0};
 std::atomic<uint32_t> s_rate{0};
 std::atomic<uint8_t> s_channels{0};
 std::atomic<uint32_t> s_bad_frames{0};
-std::atomic<uint32_t> s_starves{0};
+// Times playback ran dry after its first PCM and paused to rebuffer.
+std::atomic<uint32_t> s_underruns{0};
 std::atomic<uint16_t> s_bitrate{0};
 std::atomic<uint32_t> s_buffer_bytes{0};
 std::atomic<Mp3Failure> s_failure{Mp3Failure::NONE};
@@ -136,7 +161,29 @@ void reset_diagnostics()
     s_rate.store(0, std::memory_order_release);
     s_channels.store(0, std::memory_order_release);
     s_bad_frames.store(0, std::memory_order_release);
-    s_starves.store(0, std::memory_order_release);
+    s_underruns.store(0, std::memory_order_release);
+}
+
+// Bytes of input that hold `ms` of audio at `kbps`, within the ring's limits.
+size_t cushion_bytes(uint32_t kbps, uint32_t ms)
+{
+    if (kbps == 0) kbps = DEFAULT_KBPS;
+    const uint64_t bytes = static_cast<uint64_t>(kbps) * ms / 8;  // kbit/s * ms / 8
+    if (bytes < MIN_BUFFER_BYTES) return MIN_BUFFER_BYTES;
+    if (bytes > MAX_BUFFER_BYTES) return MAX_BUFFER_BYTES;
+    return static_cast<size_t>(bytes);
+}
+
+// The bitrate in the first frame header in data[0..len), or 0 if none is
+// found. Helix records the header as the current frame's, so call this only
+// before a stream's first MP3Decode(); every MP3Decode() rereads its own.
+uint32_t header_kbps(uint8_t* data, size_t len)
+{
+    const int sync = MP3FindSyncWord(data, static_cast<int>(len));
+    if (sync < 0 || len - static_cast<size_t>(sync) < 4) return 0;
+    MP3FrameInfo info{};
+    if (MP3GetNextFrameInfo(s_decoder, &info, data + sync) != ERR_MP3_NONE) return 0;
+    return info.bitrate > 0 ? static_cast<uint32_t>(info.bitrate / 1000) : 0;
 }
 
 void release_owner_if_current(uint32_t sequence, core::AudioOwner owner)
@@ -216,7 +263,17 @@ Mp3State decode(Mp3Source* source, core::AudioOwner owner)
     uint8_t* read_ptr = s_input;
     bool amplifier_on = false;
     uint32_t consecutive_failures = 0;
-    uint32_t consecutive_starves = 0;
+    // Input the next MP3Decode() must have in hand while the source can still
+    // deliver. Above MAX_FRAME_BYTES only after a frame claimed to be longer.
+    size_t need = MAX_FRAME_BYTES;
+    bool decode_called = false;
+    uint32_t header_rate_kbps = 0;  // from the first header, before frames report it
+    // Waiting for a cushion: at the start, and again after running dry.
+    bool buffering = true;
+    uint32_t buffer_ms = START_BUFFER_MS;
+    uint32_t wait_started_ms = millis();
+    uint32_t last_input_ms = wait_started_ms;
+    size_t last_buffered = 0;
 
     // Break not just on an explicit stop request but also the moment we
     // lose arbiter ownership (e.g. Radio/Music preempting mid-track) -- see
@@ -224,38 +281,81 @@ Mp3State decode(Mp3Source* source, core::AudioOwner owner)
     // arbiter's atomic state without the owner mutex, safe for this
     // per-frame hot path.
     while (!s_stop_requested.load(std::memory_order_acquire) && s_arbiter.holds(owner)) {
-        if (bytes_left < REFILL_THRESHOLD) {
+        // Load this before draining the ring: the feeder pushes its last
+        // bytes before it clears the flag, so false here means the ring
+        // already holds everything the source will deliver.
+        const bool more = s_feed_more.load(std::memory_order_acquire);
+
+        if (bytes_left < REFILL_THRESHOLD || bytes_left < need) {
             if (bytes_left > 0 && read_ptr != s_input) {
                 memmove(s_input, read_ptr, bytes_left);
             }
             read_ptr = s_input;
-            const size_t read = s_ring.pop(s_input + bytes_left,
-                                          INPUT_SIZE - bytes_left);
-            s_buffer_bytes.store(static_cast<uint32_t>(s_ring.available_for_read()), std::memory_order_release);
-            if (read > 0) {
-                bytes_left += read;
-                consecutive_starves = 0;
-            } else if (s_feed_more.load(std::memory_order_acquire)) {
-                if (bytes_left < 128) {
-                    s_starves.fetch_add(1, std::memory_order_relaxed);
-                    if (++consecutive_starves > STARVE_LIMIT) {
-                        Serial.println("[mp3] source starved for 5 seconds");
+            bytes_left += s_ring.pop(s_input + bytes_left, INPUT_SIZE - bytes_left);
+        }
+        const size_t ring_bytes = s_ring.available_for_read();
+        s_buffer_bytes.store(static_cast<uint32_t>(ring_bytes), std::memory_order_release);
+
+        if (!more) {
+            // Finished source: decode what is left, without waiting.
+            if (bytes_left < TAIL_BYTES) {
+                if (s_feed_failed.load(std::memory_order_acquire)) result = Mp3State::ERROR_OPEN;
+                break;
+            }
+        } else {
+            const size_t buffered = bytes_left + ring_bytes;
+            const uint32_t now = millis();
+            if (!buffering && bytes_left < need) {
+                // Ran dry: less than a whole frame left and nothing queued.
+                buffering = true;
+                wait_started_ms = now;
+                last_input_ms = now;
+                last_buffered = buffered;
+                if (s_frames.load(std::memory_order_relaxed) > 0) {
+                    buffer_ms = REBUFFER_MS;
+                    s_underruns.fetch_add(1, std::memory_order_relaxed);
+                    Serial.printf("[mp3] ran dry after %u PCM frames; rebuffering\n",
+                                  static_cast<unsigned>(s_frames.load()));
+                }
+            }
+            if (buffering) {
+                if (header_rate_kbps == 0 && !decode_called) {
+                    header_rate_kbps = header_kbps(read_ptr, bytes_left);
+                }
+                const uint32_t frame_kbps = s_bitrate.load(std::memory_order_relaxed);
+                const size_t target = cushion_bytes(frame_kbps ? frame_kbps : header_rate_kbps,
+                                                    buffer_ms);
+                if (buffered < target) {
+                    if (buffered > last_buffered) {
+                        last_buffered = buffered;
+                        last_input_ms = now;
+                    } else if (now - last_input_ms > STALL_TIMEOUT_MS) {
+                        Serial.printf("[mp3] no input for %u ms; giving up\n",
+                                      static_cast<unsigned>(STALL_TIMEOUT_MS));
                         s_failure.store(Mp3Failure::TIMEOUT, std::memory_order_release);
                         result = Mp3State::ERROR_DECODE;
                         break;
                     }
-                    vTaskDelay(pdMS_TO_TICKS(STARVE_WAIT_MS));
+                    vTaskDelay(pdMS_TO_TICKS(WAIT_POLL_MS));
                     continue;
                 }
-            } else if (bytes_left < 128) {
-                if (s_feed_failed.load(std::memory_order_acquire)) result = Mp3State::ERROR_OPEN;
-                break;
+                buffering = false;
+                Serial.printf("[mp3] %s after %u ms, %u B buffered\n",
+                              s_frames.load(std::memory_order_relaxed) > 0 ? "resumed" : "starting",
+                              static_cast<unsigned>(now - wait_started_ms),
+                              static_cast<unsigned>(buffered));
+                // The input window was topped up before this check, so it
+                // now holds min(INPUT_SIZE, buffered) >= need bytes.
             }
         }
 
         const int sync = MP3FindSyncWord(read_ptr, static_cast<int>(bytes_left));
         if (sync < 0) {
-            bytes_left = 0;
+            // Keep the last byte: a sync word can straddle the refill boundary.
+            if (bytes_left > 1) {
+                read_ptr += bytes_left - 1;
+                bytes_left = 1;
+            }
             if (++consecutive_failures > 32) {
                 Serial.println("[mp3] no MP3 sync word after 32 refills");
                 s_failure.store(Mp3Failure::UNSUPPORTED, std::memory_order_release);
@@ -266,16 +366,39 @@ Mp3State decode(Mp3Source* source, core::AudioOwner owner)
         }
         read_ptr += sync;
         bytes_left -= static_cast<size_t>(sync);
+        if (more && bytes_left < need) continue;  // top up before decoding
 
+        uint8_t* const frame_start = read_ptr;
+        const size_t frame_input = bytes_left;
         int remaining = static_cast<int>(bytes_left);
+        decode_called = true;
         const int error = MP3Decode(s_decoder, &read_ptr, &remaining, s_pcm, 0);
         bytes_left = static_cast<size_t>(remaining);
-        if (error != ERR_MP3_NONE) {
-            if (error == ERR_MP3_INDATA_UNDERFLOW ||
-                error == ERR_MP3_MAINDATA_UNDERFLOW) {
-                if (!source->more()) break;
+        if (error == ERR_MP3_INDATA_UNDERFLOW) {
+            // Helix has consumed the header and side info of a frame longer
+            // than the input in hand. Give them back and decode it whole.
+            read_ptr = frame_start;
+            bytes_left = frame_input;
+            if (frame_input >= INPUT_SIZE) {
+                // Longer than the input window: not a frame this decoder
+                // can take. Step past the false sync word.
+                s_bad_frames.fetch_add(1, std::memory_order_relaxed);
+                ++read_ptr;
+                --bytes_left;
+                need = MAX_FRAME_BYTES;
                 continue;
             }
+            if (!more && ring_bytes == 0) break;  // a truncated last frame
+            need = frame_input + 1;
+            continue;
+        }
+        need = MAX_FRAME_BYTES;
+        if (error == ERR_MP3_MAINDATA_UNDERFLOW) {
+            // The frame refers back to data from before the first frame
+            // read; Helix consumed it and has no PCM yet. Normal at the start.
+            continue;
+        }
+        if (error != ERR_MP3_NONE) {
             s_bad_frames.fetch_add(1, std::memory_order_relaxed);
             if (bytes_left > 0) {
                 ++read_ptr;
@@ -374,10 +497,10 @@ Mp3State decode(Mp3Source* source, core::AudioOwner owner)
         result = s_stop_requested.load(std::memory_order_acquire)
             ? Mp3State::IDLE : Mp3State::DONE;
     }
-    Serial.printf("[mp3] end: %u PCM frames, %u bad frames, %u starves, state=%s, feed_hwm=%u/%u\n",
+    Serial.printf("[mp3] end: %u PCM frames, %u bad frames, %u underruns, state=%s, feed_hwm=%u/%u\n",
                   static_cast<unsigned>(s_frames.load()),
                   static_cast<unsigned>(s_bad_frames.load()),
-                  static_cast<unsigned>(s_starves.load()),
+                  static_cast<unsigned>(s_underruns.load()),
                   bsp_mp3_state_text(result),
                   static_cast<unsigned>(uxTaskGetStackHighWaterMark(s_feed_task)),
                   static_cast<unsigned>(FEED_STACK_BYTES));
@@ -634,7 +757,7 @@ uint32_t bsp_mp3_done_sequence(void) { return s_done_seq.load(std::memory_order_
 uint32_t bsp_mp3_sample_rate(void) { return s_rate.load(std::memory_order_acquire); }
 uint8_t bsp_mp3_channels(void) { return s_channels.load(std::memory_order_acquire); }
 uint32_t bsp_mp3_bad_frames(void) { return s_bad_frames.load(std::memory_order_acquire); }
-uint32_t bsp_mp3_starves(void) { return s_starves.load(std::memory_order_acquire); }
+uint32_t bsp_mp3_starves(void) { return s_underruns.load(std::memory_order_acquire); }
 
 const char* bsp_mp3_state_text(Mp3State state)
 {

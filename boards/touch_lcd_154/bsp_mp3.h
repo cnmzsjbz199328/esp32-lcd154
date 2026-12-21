@@ -71,6 +71,9 @@ uint32_t bsp_mp3_frames_decoded(void);
 uint32_t bsp_mp3_sample_rate(void);
 uint8_t bsp_mp3_channels(void);
 uint32_t bsp_mp3_bad_frames(void);
+// Times playback ran dry after its first PCM and paused to rebuffer. Waiting
+// for the connection and the initial buffer is not counted (it was before
+// 2026-12-22, when this counted every 10 ms wait).
 uint32_t bsp_mp3_starves(void);
 uint16_t bsp_mp3_bitrate_kbps(void);
 uint8_t bsp_mp3_buffer_percent(void);
