@@ -1,6 +1,6 @@
 # Gemini Agent 移植与小智替换计划
 
-日期：2026-12-21。状态：**歌曲播放及播放后退出 Music 重进 Gemini 已获用户确认，f2938938 串口亦有一次 Ready 证据。亮度的 PWM 写后同步回归已通过，28cefd55 已烧录、回读一致并通过启动自检；新版实际调暗待用户确认（未测，见 §13.12～§13.13）。**
+日期：2026-12-21。状态：**歌曲播放及播放后退出 Music 重进 Gemini 已获用户确认，f2938938 串口亦有一次 Ready 证据。亮度的 PWM 写后同步回归已通过，新版实际调暗待用户确认（未测，见 §13.12～§13.13）。当前设备为 8de8ecc7（工具屏障修复 + 先给选项再执行 + Google Search），已只写 app0、回读一致并通过启动自检；新功能真机未测（见 §13.14），回滚镜像 28cefd55。**
 
 ## 1. 用户目标和边界
 
@@ -181,6 +181,7 @@ MVP 可明确停止媒体且不自动续播，避免后台串音；不能损坏 
 | `adjust_setting` / `set_setting` | MVP 仅开放 brightness/volume；改变当前运行值，默认不持久写 NVS。统一 UI 缓存与 BSP，避免 Settings 下次绘制覆盖结果。quiet/熄屏没有真实服务前不声明 |
 | `get_orientation` | P4：调用本板 IMU，按本板已验证坐标映射，不能套 Cardputer 的符号或宣称有指南针 |
 | `open_app` | P4：只映射实际入口，例如 Settings/Melon/Science/Reminder/Radio/Music/Racer/Starship；必要时明确的 NetDiag 路径。先播完回复并留取消窗口，再关闭 Gemini、释放音频后切页。Music 可带 `query`（用户 2026-12-21 要求“打开 Music 搜某首歌”）：进入后按本机输入同一路径搜索，沿用 Music 自身 10 秒选择窗口后播放第一条 |
+| `offer_choices` / `choose` | 用户 2026-12-21 追加：推荐类请求先在屏幕列 2～4 个 Music 歌名或应用，用户选定后才打开；屏幕触摸/按键/BLE 与语音 `choose` 两条路径，同回合不能自选。服务端 `googleSearch` 只提供时效信息，不是本机工具（见 13.14） |
 | `get_records` | P4：重新定义为本板 Melon/Racer/Starship 成绩；移除 Slice/Pool/Piano 等不存在字段和持久化假设 |
 | `scan_wifi` | P4：只响应用户查询，异步有界扫描/去重/排序，不传密码，不擅自连接；验证扫描时对话/BLE 是否受影响。用户已允许把附近 SSID 发 Google，界面说明数据用途 |
 | `start_timer` | 后续：本板 Reminder 是时间提醒，不等于源倒计时。要么明确复用其真实能力并调整 schema，要么补独立单调时钟倒计时服务；离开页面仍走时且不覆盖既有提醒 |
@@ -315,6 +316,7 @@ Key 已获准复用 ~/.cardputer/gemini_api_key、gemini_api_key_backup、gemini
 - [x] 用户追加：Gemini 打开 Music 并搜索指定歌曲（open_app `query`）；代码、离线检查、构建与镜像检查完成，待烧录（见 13.7）。
 - [x] 用户本次同意后烧录搜歌版本，app0 回读一致、otadata 未变，自检 10 PASS / 4 WARN / 0 FAIL（见 13.9）。
 - [x] 搜歌版本升级后三槽 GCHK 均 MATCH（见 13.9）。
+- [x] 用户追加：推荐类请求先给选项、选后再执行（offer_choices/choose + Google Search）；离线测试、构建、镜像检查与只写 app0 完成，模型行为与选项交互真机未测（见 13.14）。
 - [ ] 少量用户手动真机功能验收（未测）。
 
 ### 13.1 P0 基线（2026-12-21）
@@ -558,5 +560,37 @@ Radio/Music 能否再次正常获取音频；亮度/音量工具与 Settings 页
 - 用户补充确认：“播放歌曲后退出 Music，再打开 Gemini，没有问题”。该路径记录为用户验收通过，
   与 §13.12 已捕获的 f2938938 重进 Ready 证据一致；不要求用户重复该项测试，也不将该补充反馈计为新增 API 连接。
   新版亮度调节仍等待单独反馈。
+
+### 13.14 工具屏障修复与“先给选项再执行”（2026-12-21，烧录 20:38～20:40）
+
+- 屏障修复（提交 7252659、0e59139，此前只构建未烧录，现随本镜像一并写入）：
+  工具结果发出前的模型音频/字幕被丢弃，不再卡住 ToolResponse；不会被答复的调用（回合外到达、取消后重发、
+  回合结束时仍在运行的作业）由 Conversation 通过 `releaseTool()` 解除屏障。真机未单独测试。
+- 用户要求：非明确的请求（如“了解最近流行的英文歌并播放”）先给建议列表，用户选定后再执行。实现：
+  - 新增 BLOCKING 工具 `offer_choices(app, options)`：`options` 是 `|` 分隔的 2～4 项单个字符串
+    （LiveParser 不收数组参数）。`app="Music"` 时每项按搜歌 query 清洗（≤31 B），否则每项须是可打开的应用名。
+    非法/超长/重复项、同回合已打开应用或已给过列表均拒绝并说明原因。
+  - 新增 `choose(option)`：只能在列表给出后的下一个用户回合用，打开第 option 项，与 open_app 共用“一回合一个应用”。
+    列表给出的同一回合内 `choose`/`open_app` 均返回 `wait_for_user_choice`，迫使模型等用户回答。
+  - 列表寿命：给出后保留到下一个用户回合结束（新会话即清除）。用户开始下一回合后屏幕列表收起，但该回合内仍可 `choose`。
+  - 屏幕：字幕区下方最多 4 行可选项（Music 项显示歌名，应用项显示中文名）；触摸点选、BOOT 切换焦点、KEY 短按确认、
+    BLE `input.key` up/down/enter 走同一 `pickChoice()`；返回键收起列表。选中后 800 ms 关闭 Gemini 并打开应用。
+    日志只记录 “%d options offered” / “option %d picked on screen”，不记录选项文字。
+  - setup：系统提示加入选项级判断规则；`open_app` 说明改为“只在用户明确指定时用”；
+    `tools` 追加 `{"googleSearch":{}}` 供时效性信息使用，可用 `-DGEMINI_GOOGLE_SEARCH=0` 构建去掉。
+    setup 消息 3,702 B/2 片 → 5,424 B/3 片。
+- 离线验证：主机测试 core 333,895（新增 tool choices、chat choices，setup 声明 9 个函数 + googleSearch）、
+  link 2,544、backlight 通过；`pio test -e native` 52/52；源码树 6,270 文件 Key 扫描 PASS。没有自动真实 API 测试。
+- clean 构建成功：RAM 102,776 B、Flash 1,999,081 B。镜像无 `TEST:`/`test_console`/`xiaozhi`/`xz_cfg`，含根证书包，
+  分区表与上一镜像一致；firmware.bin/elf Key 扫描 PASS。
+  镜像目录 `C:\Users\tj169\esp32-lcd154-images\gemini-0.24.0-choices-8de8ecc7\`，firmware.bin 1,999,440 B（`0x1E8250`），
+  sha256 `8de8ecc7985551c9b61db160ad3cfe1a0e1e0b16b7499b9e9e0f513916bf69b5`。回滚镜像为 28cefd55（§13.12）。
+- 按 §11 的持续授权烧录：COM10 MAC `28:84:85:56:ec:38`、ESP32-S3 v0.2、16 MB 核对通过；设备 `0x8000` 分区表与镜像一致，
+  otadata seq=1 指向 app0。`write_flash 0x10000` 只写 firmware.bin，哈希校验通过；回读 1,999,440 B 逐字节一致，
+  otadata 8,192 B 写前写后一致。未写 bootloader/分区表/otadata，未擦除，未读取或导出 NVS，未触碰 COM19。
+  启动串口 `10 PASS / 4 WARN / 0 FAIL`、launcher active。证据在仓库外
+  `C:\Users\tj169\esp32-lcd154-images\verify-choices-20261221-203835\`，日志查看前 Key 扫描均 PASS。
+- 真机未测：Live 服务端是否接受 googleSearch 与新 setup；模型是否按规则调用 offer_choices/choose；
+  列表显示、触摸/按键/BLE 选择、返回收起、选后打开 Music 搜歌。若 setup 被拒，先用 `-DGEMINI_GOOGLE_SEARCH=0` 重建排查。
 
 开发启动后在此记录结果，不把本次计划调查改写成已完成移植。

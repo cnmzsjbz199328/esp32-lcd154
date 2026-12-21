@@ -25,6 +25,18 @@ struct Launch {
 };
 
 /**
+ * @brief What offer_choices put on screen: each option is what open_app would
+ * open. The user picks one there, or by voice (the choose tool) in the next
+ * turn; nothing runs before that.
+ */
+struct Choices {
+    static constexpr int kMax = 4;
+    Launch items[kMax];
+    int count   = 0;
+    uint32_t id = 0;  // a new one for every offer
+};
+
+/**
  * @brief The only way a model request can touch the device.
  *
  * Fixed allow-list, strict arguments, at most one change per setting and turn.
@@ -50,11 +62,7 @@ public:
     void newSession();
     void beginTurn();
     /// After this every call is dropped until the next beginTurn().
-    void endTurn()
-    {
-        _turn_open  = false;
-        _job_wanted = false;
-    }
+    void endTurn();
     void cancel(const char* id);
 
     /// False when handle() would drop the call: outside a turn, without an id,
@@ -68,6 +76,19 @@ public:
     bool finishJob(ToolCall& call, ToolResult& result);
     /// The app requested by the last call, once.
     bool takeLaunch(Launch& launch);
+
+    /// The options to show and pick from, or nullptr. Offered in this turn or
+    /// the last one; hidden once the next turn begins, and gone when it ends.
+    const Choices* choices() const
+    {
+        return _choices.count && _choice_turns == 0 ? &_choices : nullptr;
+    }
+    /// The user picked option `index` (from 0) on screen: it is what opens.
+    bool pick(int index, Launch& launch);
+    void dropChoices()
+    {
+        _choices.count = 0;
+    }
 
     /// Settings written since the start.
     uint32_t writeCount() const
@@ -106,6 +127,9 @@ private:
     bool _launched              = false;
     uint32_t _write_count       = 0;
     Launch _launch;
+    Choices _choices;
+    int _choice_turns = 0;  // turns begun since the offer
+    uint32_t _offers  = 0;
 
     bool _job_running                  = false;
     bool _job_wanted                   = false;
@@ -126,6 +150,10 @@ private:
     Outcome getRecords(const ToolCall& call, ToolResult& result);
     Outcome openApp(const ToolCall& call, ToolResult& result);
     Outcome scanWifi(const ToolCall& call, ToolResult& result);
+    Outcome offerChoices(const ToolCall& call, ToolResult& result);
+    Outcome choose(const ToolCall& call, ToolResult& result);
+    /// Makes `launch` the app that opens after this answer, and says so.
+    Outcome launchApp(const Launch& launch, ToolResult& result);
 
     /// Looks up the setting a call names and reports its present value.
     bool beginSetting(const ToolCall& call, Setting& setting, int& before, ToolResult& result);

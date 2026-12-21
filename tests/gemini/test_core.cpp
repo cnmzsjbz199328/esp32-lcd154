@@ -584,6 +584,115 @@ static std::string written(const NetworkList& list, std::size_t size = 200)
     return out.c_str();
 }
 
+static void testToolChoices()
+{
+    Bench b;
+    Launch launch;
+    // A call in the turn still open (Bench::run() starts a new one each time).
+    auto sameTurn = [&b](const std::string& name, const std::string& args) {
+        CHECK(b.tools.handle(callFrom("x" + std::to_string(++b.serial), name, args), b.last) ==
+              ToolDispatcher::Outcome::Executed);
+        b.last_name = name;
+        return std::string(b.last.status);
+    };
+    const char* songs = R"({"app":"Music","options":"Espresso Sabrina Carpenter| APT  Rose\tBruno Mars |Yellow"})";
+
+    // Offered: cleaned searches on screen, nothing opens, and the model may
+    // not choose for the user in the same answer.
+    CHECK(b.run("offer_choices", songs) == "ok" && b.last.number("count") == 3);
+    CHECK(b.notice() == "列出 3 个选项，等你挑选" && !b.tools.takeLaunch(launch));
+    const Choices* offer = b.tools.choices();
+    CHECK(offer && offer->count == 3 && offer->id != 0);
+    CHECK(std::string(offer->items[0].app) == "Music" && std::string(offer->items[0].query) == "Espresso Sabrina Carpenter");
+    CHECK(std::string(offer->items[1].query) == "APT Rose Bruno Mars" && std::string(offer->items[2].query) == "Yellow");
+    CHECK(sameTurn("choose", R"({"option":1})") == "rejected" && !std::strcmp(b.last.reason, "wait_for_user_choice"));
+    CHECK(sameTurn("open_app", R"({"app":"Music","query":"Yellow"})") == "rejected" &&
+          !std::strcmp(b.last.reason, "wait_for_user_choice"));
+    CHECK(sameTurn("offer_choices", R"({"options":"Melon|Racer"})") == "rejected" &&
+          !std::strcmp(b.last.reason, "one_offer_per_turn"));
+    CHECK(b.tools.choices() == offer && !b.tools.takeLaunch(launch));
+
+    // "The second one", next turn: it opens like open_app, and the list is gone.
+    CHECK(b.run("choose", R"({"option":2})") == "ok" && b.last.number("option") == 2);
+    CHECK(b.notice() == "打开 Music 搜索「APT Rose Bruno Mars」" && b.last.text("query") == std::string("APT Rose Bruno Mars"));
+    CHECK(b.tools.takeLaunch(launch) && std::string(launch.app) == "Music" &&
+          std::string(launch.query) == "APT Rose Bruno Mars");
+    CHECK(!b.tools.choices() && b.run("choose", R"({"option":1})") == "rejected" &&
+          !std::strcmp(b.last.reason, "no_choices"));
+
+    // Apps instead of songs; a number past the end is refused, then a good one.
+    CHECK(b.run("offer_choices", R"({"app":"","options":"Melon|Racer|Starship"})") == "ok");
+    CHECK(std::string(b.tools.choices()->items[2].app) == "Starship" && !b.tools.choices()->items[2].query[0]);
+    CHECK(b.run("choose", R"({"option":4})") == "invalid_args" && !std::strcmp(b.last.reason, "no_such_option"));
+    CHECK(sameTurn("choose", R"({"option":3})") == "ok" && b.notice() == "打开 Starship");
+    CHECK(b.tools.takeLaunch(launch) && std::string(launch.app) == "Starship" && !launch.query[0]);
+
+    // Lifetime: shown until the next turn begins, choosable in it, gone after it.
+    CHECK(b.run("offer_choices", R"({"options":"Melon|Racer"})") == "ok");
+    b.tools.endTurn();
+    b.tools.endTurn();  // standby or a new connection: no turn happened
+    CHECK(b.tools.choices() != nullptr);
+    b.tools.beginTurn();
+    CHECK(!b.tools.choices());
+    CHECK(sameTurn("get_status", "{}") == "ok");
+    b.tools.endTurn();
+    CHECK(b.run("choose", R"({"option":1})") == "rejected" && !std::strcmp(b.last.reason, "no_choices"));
+    CHECK(b.run("offer_choices", R"({"options":"Melon|Racer"})") == "ok");
+    CHECK(b.run("get_status", "{}") == "ok");  // the turn after, without endTurn()
+    CHECK(b.run("choose", R"({"option":1})") == "rejected");  // and the one after that
+    CHECK(b.run("offer_choices", R"({"options":"Melon|Racer"})") == "ok");
+    b.tools.newSession();  // its model never saw them
+    CHECK(!b.tools.choices());
+
+    // Picked on screen: what opens, once; open_app in the next turn also ends it.
+    CHECK(b.run("offer_choices", songs) == "ok");
+    b.tools.endTurn();
+    CHECK(!b.tools.pick(3, launch) && !b.tools.pick(-1, launch));
+    CHECK(b.tools.pick(2, launch) && std::string(launch.query) == "Yellow" && !b.tools.choices());
+    CHECK(!b.tools.pick(0, launch));
+    CHECK(b.run("offer_choices", songs) == "ok" && b.run("open_app", R"({"app":"Radio"})") == "ok");
+    CHECK(b.tools.takeLaunch(launch) && std::string(launch.app) == "Radio");
+    CHECK(b.run("choose", R"({"option":1})") == "rejected" && !std::strcmp(b.last.reason, "no_choices"));
+    CHECK(b.run("offer_choices", songs) == "ok");
+    b.tools.dropChoices();
+    CHECK(!b.tools.choices());
+
+    // One app per turn still holds.
+    CHECK(b.run("open_app", R"({"app":"Radio"})") == "ok");
+    CHECK(sameTurn("offer_choices", R"({"options":"Melon|Racer"})") == "rejected" &&
+          !std::strcmp(b.last.reason, "one_app_per_turn"));
+    CHECK(b.tools.takeLaunch(launch) && !b.tools.choices());
+
+    // Each option is cut like a Music search: whole characters, 31 bytes.
+    CHECK(b.run("offer_choices", R"({"app":"Music","options":")" + std::string(40, 'a') + "|b\"}") == "ok");
+    CHECK(std::string(b.tools.choices()->items[0].query) == std::string(31, 'a'));
+
+    for (const auto& pair : std::initializer_list<std::pair<std::string, const char*>>{
+             {R"({"options":"Melon"})", "need_2_to_4_options_separated_by_bar"},
+             {R"({"options":"Melon, Racer, Starship"})", "unknown_app"},
+             {R"({"app":"Music","options":"Espresso, APT"})", "need_2_to_4_options_separated_by_bar"},
+             {R"({"options":"Melon|Racer|Starship|Science|Radio"})", "need_2_to_4_options_separated_by_bar"},
+             {R"({"options":"Melon|Piano"})", "unknown_app"},
+             {R"({"options":"Melon|melon"})", "unknown_app"},
+             {R"({"options":"Melon| Melon "})", "duplicate_option"},
+             {R"({"app":"Music","options":"a||b"})", "empty_option"},
+             {R"({"app":"Music","options":"a| \t |b"})", "empty_option"},
+             {R"({"app":"Racer","options":"a|b"})", "app_must_be_music"},
+             {R"({"app":5,"options":"Melon|Racer"})", "app_must_be_music"},
+             {R"({"options":5})", "missing_options"},
+             {"{}", "missing_options"},
+             {R"({"app":"Music","options":"a|b","play":true})", "unexpected_argument"},
+             {R"({"app":"Music","options":")" + std::string(170, 'a') + "\"}", "options_too_long"},
+         }) {
+        CHECK(b.run("offer_choices", pair.first) == "invalid_args" && !std::strcmp(b.last.reason, pair.second));
+        CHECK(!b.tools.choices());
+    }
+    CHECK(b.run("offer_choices", R"({"options":"Melon|Racer"})") == "ok");
+    for (const char* args : {R"({"option":0})", R"({"option":5})", R"({"option":"2"})", R"({"option":1.5})", "{}"}) {
+        CHECK(b.run("choose", args) == "invalid_args" && !std::strcmp(b.last.reason, "option_must_be_1_to_4"));
+    }
+}
+
 static void testToolScan()
 {
     NetworkList list;
@@ -817,7 +926,9 @@ static void testSetupTools()
         const std::string name(at, std::strcspn(at, "\""));
         CHECK(b.run(name, R"({"bad":1})") == "invalid_args");
     }
-    CHECK(declared == 7);
+    CHECK(declared == 9);
+    // Grounding is Google's own tool, run on its side: nothing to dispatch.
+    CHECK(std::strstr(kSetupTemplate, "]},{\"googleSearch\":{}}],") != nullptr);
     // Tools of the Cardputer that this board does not have are not declared.
     for (const char* name : {"start_timer", "list_files", "save_note"}) {
         CHECK(!std::strstr(kSetupTemplate, (std::string("\"") + name + "\"").c_str()));
@@ -1244,6 +1355,96 @@ static void testConversationToolRelease()
     CHECK(scan.link.log.find("result:") == std::string::npos);
 }
 
+static void testConversationChoices()
+{
+    // The model offers first and speaks after; the list stays when the answer is over.
+    auto offer = [](Chat& chat) {
+        CHECK(chat.talk.sendText("最近流行的英文歌，放一首", chat.now));
+        chat.link.ask("offer", "offer_choices",
+                      R"({"app":"Music","options":"Espresso Sabrina Carpenter|APT Rose Bruno Mars|Yellow Coldplay"})");
+        chat.step();
+        CHECK(chat.link.last_result.number("count") == 3 && chat.talk.choices() && chat.talk.choices()->count == 3);
+        CHECK(!chat.talk.launch() && std::string(chat.talk.toolNotice()) == "列出 3 个选项，等你挑选");
+        chat.hear();
+        chat.link.push(LiveEvent::TurnComplete);
+        chat.step();
+        chat.finish();
+        CHECK(chat.talk.choices() && !chat.talk.launch());
+    };
+
+    // Picked on screen: opens a moment later, without asking the model anything.
+    Chat tap;
+    tap.open();
+    offer(tap);
+    tap.link.log.clear();
+    CHECK(!tap.talk.pick(3, tap.now) && tap.talk.pick(1, tap.now));
+    CHECK(!tap.talk.choices() && std::string(tap.talk.launch()->query) == "APT Rose Bruno Mars");
+    CHECK(!tap.talk.launchDue(tap.now));
+    tap.step(Conversation::kLaunchAfterReplyMs + 10);
+    CHECK(tap.talk.launchDue(tap.now) && tap.link.log.empty());
+
+    // Picked by voice in the next turn: not shown while it runs, opens after it.
+    Chat voice;
+    voice.open();
+    offer(voice);
+    CHECK(voice.talk.sendText("第二首", voice.now) && !voice.talk.choices());
+    voice.link.ask("choose", "choose", R"({"option":2})");
+    voice.step();
+    CHECK(voice.talk.launch() && std::string(voice.talk.launch()->query) == "APT Rose Bruno Mars");
+    CHECK(std::string(voice.talk.toolNotice()) == "打开 Music 搜索「APT Rose Bruno Mars」");
+    voice.hear();
+    voice.link.push(LiveEvent::TurnComplete);
+    voice.step();
+    voice.finish();
+    voice.step(Conversation::kLaunchDelayMs);
+    CHECK(voice.talk.launchDue(voice.now));
+
+    // Something else next: the list is gone once that turn ends.
+    Chat other;
+    other.open();
+    offer(other);
+    CHECK(other.talk.sendText("现在几点", other.now));
+    other.link.ask("status", "get_status", "{}");
+    other.step();
+    other.hear();
+    other.link.push(LiveEvent::TurnComplete);
+    other.step();
+    other.finish();
+    CHECK(!other.talk.choices() && !other.talk.pick(0, other.now) && !other.talk.launch());
+
+    // None of them.
+    Chat none;
+    none.open();
+    offer(none);
+    CHECK(none.talk.dismissChoices() && !none.talk.choices() && !none.talk.dismissChoices());
+
+    // Picked while "pick one" still plays: opens after the reply, not over it.
+    Chat early;
+    early.open();
+    CHECK(early.talk.sendText("推荐个游戏", early.now));
+    early.link.ask("offer", "offer_choices", R"({"options":"Melon|Racer|Starship"})");
+    early.step();
+    early.hear();
+    CHECK(early.talk.pick(2, early.now) && std::string(early.talk.launch()->app) == "Starship");
+    early.step(Conversation::kLaunchDelayMs);
+    CHECK(!early.talk.launchDue(early.now));
+    early.link.push(LiveEvent::TurnComplete);
+    early.step();
+    early.finish();
+    early.step(Conversation::kLaunchAfterReplyMs + 10);
+    CHECK(early.talk.launchDue(early.now));
+
+    // Left alone into standby: still there, and picking needs no connection.
+    Chat idle;
+    idle.open();
+    offer(idle);
+    idle.step(Conversation::kIdleTimeoutMs + 10);
+    CHECK(idle.talk.phase() == Chat::Phase::Standby && idle.talk.choices());
+    CHECK(idle.talk.pick(0, idle.now));
+    idle.step(Conversation::kLaunchAfterReplyMs + 10);
+    CHECK(idle.talk.launchDue(idle.now) && std::string(idle.talk.launch()->query) == "Espresso Sabrina Carpenter");
+}
+
 static void testConversationSettings()
 {
     // "Darker and quieter": both changes are made, and both are shown.
@@ -1626,6 +1827,7 @@ int main()
                  {"tool reading", testToolReading},
                  {"tool apps", testToolApps},
                  {"tool scan", testToolScan},
+                 {"tool choices", testToolChoices},
                  {"message text", testMessageText},
                  {"tool result", testToolResult},
                  {"tool once", testToolOnce},
@@ -1637,6 +1839,7 @@ int main()
                  {"chat voice", testConversationVoice},
                  {"chat tools", testConversationTools},
                  {"chat tool release", testConversationToolRelease},
+                 {"chat choices", testConversationChoices},
                  {"chat settings", testConversationSettings},
                  {"chat launch", testConversationLaunch},
                  {"chat interruptions", testConversationInterruptions},

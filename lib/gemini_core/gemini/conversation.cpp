@@ -244,6 +244,25 @@ bool Conversation::cancel(uint32_t now)
     }
 }
 
+bool Conversation::pick(int index, uint32_t now)
+{
+    if (!_tools.pick(index, _launch)) return false;
+    // Chosen just now: no time to change one's mind is needed, only a moment
+    // to see what opens.
+    _launch_at = now + kLaunchAfterReplyMs;
+    touch(now);
+    ++_revision;
+    return true;
+}
+
+bool Conversation::dismissChoices()
+{
+    if (!_tools.choices()) return false;
+    _tools.dropChoices();
+    ++_revision;
+    return true;
+}
+
 bool Conversation::dropLaunch()
 {
     if (!_launch.app) return false;

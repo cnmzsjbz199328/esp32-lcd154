@@ -34,6 +34,17 @@ link 2,519（含新增 tool audio barrier）、backlight 与 native 52/52 通过
 backlight 与 native 52/52 通过，去掉解除的负对照超时失败；设备构建成功（Flash 1,994,109 B）。
 未烧录，真机未测。
 
+先给选项再执行：推荐类请求（如“最近流行的英文歌，放一首”）由模型调用新工具
+`offer_choices`（`|` 分隔 2～4 项，Music 歌名或应用名），屏幕列出选项；用户可触摸点选、
+BOOT/KEY 或 BLE up/down/enter 选择，也可说“第几个”由模型调用 `choose`；返回键收起。
+给出列表的同一回合内 `choose`/`open_app` 被拒绝，列表保留到下一个用户回合结束。明确的请求仍直接
+`open_app`。setup 追加 `googleSearch` 工具获取时效信息（`-DGEMINI_GOOGLE_SEARCH=0` 可去掉），
+setup 由 3,702 B/2 片增至 5,424 B/3 片。主机测试 core 333,895、link 2,544、backlight、
+native 52/52 通过；clean 构建 RAM 102,776 B、Flash 1,999,081 B；镜像 8de8ecc7…（1,999,440 B）
+Key/正常镜像检查 PASS。2026-12-21 20:38～20:40 核对设备与分区后只写 COM10/app0（含上面两项
+屏障修复），回读一致，otadata 未变，自检 10 PASS / 4 WARN / 0 FAIL。Google Search 是否被服务端接受、
+模型是否按规则给选项、屏幕选择与选后打开 Music 均真机未测（移植计划 §13.14）。
+
 The Home entry at index 6 is now Gemini Agent: Gemini Live voice and text
 chat with subtitles, brightness/volume/status/orientation/records/app/WiFi-scan
 tools, three API key slots with project-grouped cooldowns, at most two

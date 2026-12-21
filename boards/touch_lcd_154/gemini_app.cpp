@@ -79,6 +79,14 @@ constexpr int kButtonsY      = 198;
 constexpr int kButtonH       = 40;
 constexpr int kTextLeft      = 6;
 constexpr int kTextWidth     = 228;
+// Options offered by the model take the transcript's place: the question on
+// its first line, then one row per option. chat_focus 0..2 are the buttons,
+// kFocusChoice + i option i.
+constexpr int kChoiceTop   = kTranscriptTop + kLineH;
+constexpr int kChoiceH     = 32;
+constexpr int kFocusChoice = 3;
+static_assert(kChoiceTop + Choices::kMax * kChoiceH <= kTranscriptTop + kTranscriptLines * kLineH,
+              "every option fits where the transcript was");
 
 // Keyboard layout
 constexpr int kKeyTop   = 60;
@@ -172,6 +180,23 @@ template <typename T>
 T* takePsram(std::size_t count)
 {
     return static_cast<T*>(heap_caps_calloc(count, sizeof(T), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+}
+
+/// An app as an option shows its launcher name and what it is.
+const char* appLabel(const char* app)
+{
+    static constexpr struct {
+        const char* app;
+        const char* label;
+    } kLabels[] = {
+        {"Settings", "Settings 设置"},  {"Melon", "Melon 重力小球"},   {"Science", "Science 科学演示"},
+        {"Reminder", "Reminder 提醒"},  {"Radio", "Radio 网络电台"},  {"Music", "Music 音乐"},
+        {"Racer", "Racer 赛车"},        {"Starship", "Starship 星舰"},
+    };
+    for (const auto& known : kLabels) {
+        if (std::strcmp(known.app, app) == 0) return known.label;
+    }
+    return app;
 }
 
 const char* stageText(Stage stage)
@@ -319,9 +344,10 @@ struct Runtime {
     ChatDraft draft;
     bool draft_waiting = false;
     bool remote_text   = false;  // input.text pieces are being joined until "final"
-    int chat_focus     = 1;  // keyboard, talk, settings
+    int chat_focus     = 1;  // keyboard, talk, settings, then the options
     int scroll         = 0;  // lines up from the newest
     Holder holder      = Holder::None;
+    uint32_t shown_offer = 0;  // Choices::id last seen, to focus a new list
 
     // Keyboard
     int key_focus = kKeySend;
@@ -387,6 +413,9 @@ struct Runtime {
     void releaseTalk(Holder by, uint32_t now);
     void toggleTalk(Holder by, uint32_t now);
     void back(uint32_t now);
+    /// The options on screen, or nullptr (none, or not in view).
+    const Choices* shownChoices() const;
+    void pickChoice(int index, uint32_t now);
     void typeChar(const char* utf8);
     void pressKey(int index, uint32_t now);
     void submitDraft(uint32_t now);
@@ -409,7 +438,10 @@ struct Runtime {
     void drawChat();
     void drawHeader(const char* status, uint16_t status_color, const char* right);
     void drawTranscript();
+    void drawChoices(const Choices& offer);
     void drawNotice();
+    /// Bytes of `text` that fit in `width` pixels, whole characters only.
+    std::size_t fitBytes(const char* text, int width) const;
     void drawButtons();
     void drawKeyboard();
     void drawSettings();
@@ -511,6 +543,19 @@ void Runtime::step()
         return;
     }
 
+    // A new list takes the focus, so KEY picks its first option at once and
+    // BOOT steps through them. Once it is gone the talk button has it again.
+    const Choices* offer = talk.choices();
+    if ((offer ? offer->id : 0) != shown_offer) {
+        shown_offer = offer ? offer->id : 0;
+        if (offer) {
+            chat_focus = kFocusChoice;
+            Serial.printf("[gemini] %d options offered\n", offer->count);
+        }
+        dirty = true;
+    }
+    if (chat_focus >= kFocusChoice && (!offer || chat_focus >= kFocusChoice + offer->count)) chat_focus = 1;
+
     const Phase phase = talk.phase();
     // A talk the board no longer holds (sent at 15 s, failed, interrupted, no
     // microphone) is let go. Held talk turns Ready into Recording within
@@ -591,16 +636,38 @@ void Runtime::key(const char* name, const char* event, const char* char_val)
 
 void Runtime::chatKey(const char* name, const char* char_val, uint32_t now)
 {
+    // Options on screen come first in the focus cycle, then the three buttons;
+    // up and down move between the options instead of scrolling.
+    const Choices* offer = shownChoices();
+    const int options    = offer ? offer->count : 0;
+    if (chat_focus >= kFocusChoice + options) chat_focus = 1;
+    const int focusable = options + 3;
+    const int position  = chat_focus >= kFocusChoice ? chat_focus - kFocusChoice : options + chat_focus;
+    auto focusAt        = [&](int at) { chat_focus = at < options ? kFocusChoice + at : at - options; };
     if (is(name, "next") || is(name, "right")) {
-        chat_focus = (chat_focus + 1) % 3;
+        focusAt((position + 1) % focusable);
     } else if (is(name, "left")) {
-        chat_focus = (chat_focus + 2) % 3;
+        focusAt((position + focusable - 1) % focusable);
     } else if (is(name, "up")) {
-        ++scroll;
+        if (!options) {
+            ++scroll;
+        } else if (chat_focus > kFocusChoice) {
+            --chat_focus;
+        } else if (chat_focus < kFocusChoice) {
+            chat_focus = kFocusChoice + options - 1;
+        }
     } else if (is(name, "down")) {
-        scroll = scroll > 0 ? scroll - 1 : 0;
+        if (!options) {
+            scroll = scroll > 0 ? scroll - 1 : 0;
+        } else if (chat_focus >= kFocusChoice) {
+            chat_focus = chat_focus + 1 < kFocusChoice + options ? chat_focus + 1 : 1;
+        }
     } else if (is(name, "enter")) {
-        activate(Target::Button, chat_focus, now);
+        if (chat_focus >= kFocusChoice) {
+            activate(Target::Choice, chat_focus - kFocusChoice, now);
+        } else {
+            activate(Target::Button, chat_focus, now);
+        }
     } else if (is(name, "back")) {
         back(now);
     } else if (is(name, "char")) {
@@ -694,6 +761,12 @@ Target Runtime::hit(int x, int y, int& index) const
                 index = x < 80 ? 0 : x < 160 ? 1 : 2;
                 return Target::Button;
             }
+            if (const Choices* offer = shownChoices()) {
+                // The list does not scroll: it all fits.
+                if (y < kChoiceTop || y >= kChoiceTop + offer->count * kChoiceH) return Target::None;
+                index = (y - kChoiceTop) / kChoiceH;
+                return Target::Choice;
+            }
             if (y >= kTranscriptTop && y < kNoticeY) return Target::Transcript;
             return Target::None;
         case View::Keyboard:
@@ -755,6 +828,10 @@ void Runtime::touch(bool down, int x, int y)
         if (touch_target == Target::Key && touch_index >= 0) {
             key_focus = touch_index;
             dirty     = true;
+        }
+        if (touch_target == Target::Choice && view == View::Chat) {
+            chat_focus = kFocusChoice + touch_index;  // shows what lifting the finger picks
+            dirty      = true;
         }
         return;
     }
@@ -831,6 +908,10 @@ void Runtime::activate(Target target, int index, uint32_t now)
             changeRow(index, 1);
             return;
         case Target::Choice:
+            if (view == View::Chat) {
+                pickChoice(index, now);
+                return;
+            }
             confirm_focus = index;
             confirmKey("enter");
             return;
@@ -878,6 +959,7 @@ void Runtime::back(uint32_t now)
         return;
     }
     if (talk.dropLaunch()) return;
+    if (shownChoices() && talk.dismissChoices()) return;  // none of them
     if (talk.cancel(now)) return;
     if (draft_waiting) {
         draft_waiting = false;
@@ -889,6 +971,21 @@ void Runtime::back(uint32_t now)
         return;
     }
     beginClosing();
+}
+
+const Choices* Runtime::shownChoices() const
+{
+    // While recording, the transcript area shows the microphone instead.
+    if (view != View::Chat || talk.phase() == Phase::Recording) return nullptr;
+    return talk.choices();
+}
+
+void Runtime::pickChoice(int index, uint32_t now)
+{
+    if (!shownChoices() || !talk.pick(index, now)) return;
+    Serial.printf("[gemini] option %d picked on screen\n", index + 1);
+    chat_focus = 1;
+    scroll     = 0;
 }
 
 void Runtime::typeChar(const char* utf8)
@@ -1287,6 +1384,11 @@ void Runtime::drawTranscript()
         return;
     }
 
+    if (const Choices* offer = shownChoices()) {
+        drawChoices(*offer);
+        return;
+    }
+
     const std::string& question = talk.question();
     const std::string& answer   = talk.answer();
     const bool failed           = phase == Phase::Failed;
@@ -1336,6 +1438,47 @@ void Runtime::drawTranscript()
     }
 }
 
+void Runtime::drawChoices(const Choices& offer)
+{
+    // What they answer, on the first line.
+    const std::string& question = talk.question();
+    char asked[Conversation::kMaxQuestion + 16];
+    std::snprintf(asked, sizeof(asked), question.empty() ? "选一个：" : "你：%s", question.c_str());
+    drawText(asked, fitBytes(asked, kTextWidth), kTextLeft, kTranscriptTop, kUser);
+
+    for (int i = 0; i < offer.count; ++i) {
+        const int y         = kChoiceTop + i * kChoiceH;
+        const Launch& item  = offer.items[i];
+        const char* label   = item.query[0] ? item.query : appLabel(item.app);
+        const bool focused  = chat_focus == kFocusChoice + i;
+        canvas.fillRoundRect(2, y + 1, kScreen - 4, kChoiceH - 2, 6, kPanel);
+        if (focused) {
+            canvas.drawRoundRect(2, y + 1, kScreen - 4, kChoiceH - 2, 6, kFocus);
+            canvas.drawRoundRect(3, y + 2, kScreen - 6, kChoiceH - 4, 5, kFocus);
+        }
+        char number[4];
+        std::snprintf(number, sizeof(number), "%d", i + 1);
+        const int text_y = y + (kChoiceH - 15) / 2;
+        drawText(number, std::strlen(number), 12, text_y, kAccent);
+        constexpr int kLabelLeft = 28;
+        drawText(label, fitBytes(label, kScreen - kLabelLeft - 10), kLabelLeft, text_y, kText);
+    }
+}
+
+std::size_t Runtime::fitBytes(const char* text, int width) const
+{
+    std::size_t length = 0;
+    int used           = 0;
+    while (text[length]) {
+        const std::size_t size = utf8Length(text + length);
+        const int glyph        = static_cast<unsigned char>(text[length]) < 0x80 ? glyphs.half : glyphs.full;
+        if (used + glyph > width) break;
+        used += glyph;
+        length += size;
+    }
+    return length;
+}
+
 void Runtime::drawNotice()
 {
     char line[96];
@@ -1349,6 +1492,11 @@ void Runtime::drawNotice()
     } else if (draft_waiting) {
         text  = "发送中…";
         color = kUser;
+    } else if (shownChoices()) {
+        // Without a connection only the screen can choose: talking starts anew.
+        const Phase phase = talk.phase();
+        text  = phase == Phase::Standby || phase == Phase::Failed ? "点选一项，返回取消" : "点选或说“第几个”，返回取消";
+        color = kFocus;
     } else if (talk.notice() == Notice::Tool) {
         text  = talk.toolNotice();
         color = kGood;
@@ -1364,17 +1512,7 @@ void Runtime::drawNotice()
         color = kUser;
     }
     if (!text || !*text) return;
-    // One line: cut what does not fit.
-    std::size_t length = 0;
-    int width          = 0;
-    while (text[length]) {
-        const std::size_t size = utf8Length(text + length);
-        const int glyph        = static_cast<unsigned char>(text[length]) < 0x80 ? glyphs.half : glyphs.full;
-        if (width + glyph > kTextWidth) break;
-        width += glyph;
-        length += size;
-    }
-    drawText(text, length, kTextLeft, kNoticeY + 2, color);
+    drawText(text, fitBytes(text, kTextWidth), kTextLeft, kNoticeY + 2, color);  // one line: cut the rest
 }
 
 void Runtime::drawButtons()

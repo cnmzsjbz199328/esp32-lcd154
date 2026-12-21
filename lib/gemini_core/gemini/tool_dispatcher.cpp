@@ -124,11 +124,26 @@ const ToolDispatcher::Tool ToolDispatcher::kTools[] = {
     {"get_records", &ToolDispatcher::getRecords},
     {"open_app", &ToolDispatcher::openApp},
     {"scan_wifi", &ToolDispatcher::scanWifi},
+    {"offer_choices", &ToolDispatcher::offerChoices},
+    {"choose", &ToolDispatcher::choose},
 };
 
 const char* const ToolDispatcher::kApps[] = {"Settings", "Melon", "Science", "Reminder",
                                              "Radio",    "Music", "Racer",   "Starship"};
 const int ToolDispatcher::kAppCount       = static_cast<int>(std::size(kApps));
+
+namespace {
+
+/// The app called exactly `name`, as kApps holds it, or nullptr.
+const char* appNamed(const char* name)
+{
+    for (int i = 0; i < ToolDispatcher::kAppCount; ++i) {
+        if (name && same(ToolDispatcher::kApps[i], name)) return ToolDispatcher::kApps[i];
+    }
+    return nullptr;
+}
+
+}  // namespace
 
 /* ---------------------------------- Calls --------------------------------- */
 
@@ -139,6 +154,7 @@ void ToolDispatcher::newSession()
     _next = 0;
     beginTurn();
     endTurn();
+    _choices.count = 0;  // the new session's model never saw them
 }
 
 void ToolDispatcher::beginTurn()
@@ -147,6 +163,15 @@ void ToolDispatcher::beginTurn()
     _changed   = 0;
     _launched  = false;
     _launch    = Launch();
+    // Options stay for one more turn ("the second one"), and only one.
+    if (_choices.count && ++_choice_turns > 1) _choices.count = 0;
+}
+
+void ToolDispatcher::endTurn()
+{
+    _turn_open  = false;
+    _job_wanted = false;
+    if (_choice_turns > 0) _choices.count = 0;  // the turn after the offer is over
 }
 
 const ToolDispatcher::Entry* ToolDispatcher::find(const char* id) const
@@ -403,32 +428,115 @@ ToolDispatcher::Outcome ToolDispatcher::openApp(const ToolCall& call, ToolResult
 {
     if (call.malformed) return invalid(result, "malformed_call");
     if (!onlyArgs(call, {"app", "query"})) return invalid(result, "unexpected_argument");
-    const char* name = string(call, "app");
-    const auto* app =
-        std::find_if(kApps, kApps + kAppCount, [name](const char* known) { return name && same(known, name); });
-    if (app == kApps + kAppCount) return invalid(result, "unknown_app");
-    result.setText("app", *app);
+    Launch launch;
+    launch.app = appNamed(string(call, "app"));
+    if (!launch.app) return invalid(result, "unknown_app");
+    result.setText("app", launch.app);
 
     // An empty query is what a model may send for "no query": it just opens the app.
-    char query[Launch::kQuerySize] = {};
     if (const ToolArg* arg = findArg(call, "query")) {
-        if (arg->type != ToolArg::kString || !cleanQuery(call.textOf(*arg), query, sizeof(query))) {
+        if (arg->type != ToolArg::kString || !cleanQuery(call.textOf(*arg), launch.query, sizeof(launch.query))) {
             return invalid(result, "bad_query");
         }
-        if (query[0] && !same(*app, "Music")) return invalid(result, "query_only_for_music");
+        if (launch.query[0] && !same(launch.app, "Music")) return invalid(result, "query_only_for_music");
     }
+    // Options were put on screen in this turn: the user decides, not the model.
+    if (choices()) return answer(result, "rejected", "wait_for_user_choice");
+    return launchApp(launch, result);
+}
 
+ToolDispatcher::Outcome ToolDispatcher::launchApp(const Launch& launch, ToolResult& result)
+{
     if (_launched) return answer(result, "rejected", "one_app_per_turn");
-    _launched   = true;
-    _launch.app = *app;
-    std::memcpy(_launch.query, query, sizeof(query));
-    if (query[0]) {
-        result.setText("query", query);
+    _launched      = true;
+    _launch        = launch;
+    _choices.count = 0;  // whatever was on offer, this is what opens
+    if (launch.query[0]) {
+        result.setText("query", launch.query);
         result.setText("opens", "回答结束后打开 Music 搜索 query，约 10 秒后自动播放第一条结果；用户可另选，或点返回取消");
     } else {
         result.setText("opens", "回答结束后自动打开，用户可点返回取消");
     }
     return Outcome::Executed;
+}
+
+ToolDispatcher::Outcome ToolDispatcher::offerChoices(const ToolCall& call, ToolResult& result)
+{
+    if (call.malformed) return invalid(result, call.too_long ? "options_too_long" : "malformed_call");
+    if (!onlyArgs(call, {"app", "options"})) return invalid(result, "unexpected_argument");
+    const char* options = string(call, "options");
+    if (!options) return invalid(result, "missing_options");
+    // Music: every option is a search. Otherwise every option is an app name.
+    bool music = false;
+    if (const ToolArg* arg = findArg(call, "app")) {
+        const char* app = arg->type == ToolArg::kString ? call.textOf(*arg) : nullptr;
+        if (!app || (app[0] && !same(app, "Music"))) return invalid(result, "app_must_be_music");
+        music = app[0] != '\0';
+    }
+
+    Choices offer;
+    for (const char* at = options;;) {
+        const char* bar          = std::strchr(at, '|');
+        const std::size_t length = bar ? static_cast<std::size_t>(bar - at) : std::strlen(at);
+        if (offer.count == Choices::kMax) return invalid(result, "need_2_to_4_options_separated_by_bar");
+        char text[ToolCall::kTextSize];  // a piece of one argument cannot be longer
+        std::memcpy(text, at, length);
+        text[length] = '\0';
+        Launch& item = offer.items[offer.count++];
+        if (music) {
+            item.app = "Music";
+            if (!cleanQuery(text, item.query, sizeof(item.query))) return invalid(result, "bad_option");
+            if (!item.query[0]) return invalid(result, "empty_option");
+        } else {
+            char name[Launch::kQuerySize] = {};
+            if (!cleanQuery(text, name, sizeof(name))) return invalid(result, "bad_option");
+            item.app = appNamed(name);
+            if (!item.app) return invalid(result, "unknown_app");
+        }
+        for (int i = 0; i + 1 < offer.count; ++i) {
+            if (same(offer.items[i].app, item.app) && same(offer.items[i].query, item.query)) {
+                return invalid(result, "duplicate_option");
+            }
+        }
+        if (!bar) break;
+        at = bar + 1;
+    }
+    if (offer.count < 2) return invalid(result, "need_2_to_4_options_separated_by_bar");
+
+    if (_launched) return answer(result, "rejected", "one_app_per_turn");
+    // Within a turn, choices() means "offered in this turn": a second list
+    // would replace the one being read out. A later turn may replace it.
+    if (choices()) return answer(result, "rejected", "one_offer_per_turn");
+    offer.id      = ++_offers;
+    _choices      = offer;
+    _choice_turns = 0;
+    result.set("count", offer.count);
+    result.setText("shown", "选项已显示在屏幕上。用一句话请用户挑选，不要替用户选；用户说出编号或名字后调用 choose");
+    return Outcome::Executed;
+}
+
+ToolDispatcher::Outcome ToolDispatcher::choose(const ToolCall& call, ToolResult& result)
+{
+    if (call.malformed) return invalid(result, "malformed_call");
+    if (!onlyArgs(call, {"option"})) return invalid(result, "unexpected_argument");
+    int option = 0;
+    if (!integer(findArg(call, "option"), 1, Choices::kMax, option)) return invalid(result, "option_must_be_1_to_4");
+    if (!_choices.count) return answer(result, "rejected", "no_choices");
+    if (_choice_turns == 0) return answer(result, "rejected", "wait_for_user_choice");
+    if (option > _choices.count) return invalid(result, "no_such_option");
+    const Launch chosen = _choices.items[option - 1];
+    result.set("option", option);
+    result.setText("app", chosen.app);
+    return launchApp(chosen, result);
+}
+
+bool ToolDispatcher::pick(int index, Launch& launch)
+{
+    const Choices* offer = choices();
+    if (!offer || index < 0 || index >= offer->count) return false;
+    launch         = offer->items[index];
+    _choices.count = 0;
+    return true;
 }
 
 bool ToolDispatcher::takeLaunch(Launch& launch)

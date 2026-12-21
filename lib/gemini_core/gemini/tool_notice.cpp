@@ -49,7 +49,9 @@ void describeTool(const char* name, const ToolResult& result, char* out, std::si
         describeSetting(result, out, size);
     } else if (same(name, "scan_wifi")) {
         std::snprintf(out, size, "附近找到 %d 个 WiFi", result.number("count"));
-    } else if (same(name, "open_app")) {
+    } else if (same(name, "offer_choices")) {
+        std::snprintf(out, size, "列出 %d 个选项，等你挑选", result.number("count"));
+    } else if (same(name, "open_app") || same(name, "choose")) {
         if (result.text("query")[0]) {
             std::snprintf(out, size, "打开 %s 搜索「%s」", result.text("app"), result.text("query"));
         } else {

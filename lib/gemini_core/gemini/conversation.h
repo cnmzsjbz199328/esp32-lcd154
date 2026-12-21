@@ -72,6 +72,19 @@ public:
     }
     /// Stays here instead. False if no app was about to open.
     bool dropLaunch();
+    /// Options offered by the model for the user to pick from, or nullptr.
+    /// Once the next turn begins they are not shown (but can still be chosen
+    /// by voice in it), and when it ends they are gone.
+    const Choices* choices() const
+    {
+        return _tools.choices();
+    }
+    /// The user picked option `index` (from 0) on screen. It opens like an
+    /// open_app call, once the reply still playing is over; even without a
+    /// connection. False if there is no such option.
+    bool pick(int index, uint32_t now);
+    /// None of them, thanks. False if none were shown.
+    bool dismissChoices();
     void touch(uint32_t now)
     {
         _last_activity = now;
