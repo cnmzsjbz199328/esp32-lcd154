@@ -14,17 +14,13 @@
 
 #include <cstring>
 
+#include "bsp.h"
 #include "gemini/os_port.h"
 #include "nvs_settings.h"
 
 namespace gemini {
 
 namespace {
-
-// Arduino-ESP32 2.0.17 has ESP-IDF's bundle check but no bundle: this one is
-// Mozilla's root list (tools/gemini/gen_crt_bundle.py, embedded by
-// board_build.embed_files in platformio.ini).
-extern const uint8_t kRootBundle[] asm("_binary_boards_touch_lcd_154_certs_x509_crt_bundle_bin_start");
 
 // A real clock is required before connecting (Stage::Clock), so anything
 // earlier than this is a clock that was never set.
@@ -64,11 +60,15 @@ Failure EspTlsIo::open(const char* host, int port, int timeout_ms)
     os::logLine("[gemini] heap before tls: free=%u largest=%u", (unsigned)free_internal, (unsigned)largest);
     if (free_internal < kMinFreeInternal || largest < kMinLargestBlock) return Failure::NoMemory;
 
+    // Mozilla's root list (Arduino-ESP32 2.0.17 ships none), installed once
+    // for every TLS client on the board. It is no longer re-set per
+    // connection: that freed the shared index under any handshake running on
+    // another task (tls_ca_bundle.cpp).
+    if (!bsp_tls_ca_bundle()) return Failure::Certificate;
+
     _tls = esp_tls_init();
     if (!_tls) return Failure::NoMemory;
 
-    // Set again each time: nothing else may have replaced or freed it since.
-    arduino_esp_crt_bundle_set(kRootBundle);
     esp_tls_cfg_t config      = {};
     config.crt_bundle_attach  = arduino_esp_crt_bundle_attach;  // trusted roots, never "insecure"
     config.timeout_ms         = timeout_ms;

@@ -11,11 +11,18 @@
 #include <HTTPClient.h>
 #include <WiFi.h>
 
+#include "net/http_transport.h"
 #include "services/http_json.h"
 #endif
 
 namespace companion {
 namespace services {
+
+namespace {
+// One HTTPS weather request, verified handshake included, runs on this stack
+// every 10 minutes on every page; its low-water mark is logged each time.
+constexpr uint32_t TASK_STACK_BYTES = 6144;
+}  // namespace
 
 void WeatherService::begin()
 {
@@ -34,7 +41,7 @@ void WeatherService::begin()
         [](void* arg) {
             static_cast<WeatherService*>(arg)->run_task();
         },
-        "companion_weather", 6144, this, 1, &task, 0);
+        "companion_weather", TASK_STACK_BYTES, this, 1, &task, 0);
     if (created != pdPASS || !task) {
         Serial.println("[companion/weather] task creation failed");
         vSemaphoreDelete(m_result_mutex);
@@ -128,6 +135,7 @@ void WeatherService::run_task()
 bool WeatherService::fetch_once(const char* city, core::WeatherData& out)
 {
 #if defined(ARDUINO)
+    net::HttpTransport transport;  // declared first: outlives `http`
     HTTPClient http;
     char url[192];
     const int n = snprintf(url, sizeof(url), "%s/api/weather?city=%s",
@@ -137,29 +145,29 @@ bool WeatherService::fetch_once(const char* city, core::WeatherData& out)
         return false;
     }
 
-    // Do not add an insecure TLS escape hatch here. The platform HTTP client
-    // owns certificate policy; a deployment without a trust store is reported
-    // as a service failure instead of silently weakening transport security.
-    if (!http.begin(url)) {
+    // Do not add an insecure TLS escape hatch here. The transport verifies an
+    // https server against the board's root bundle; a board without one is
+    // reported as a service failure instead of silently weakening security.
+    if (!transport.begin(http, url)) {
         Serial.println("[companion/weather] HTTP begin failed");
         return false;
     }
     http.setConnectTimeout(3000);
     http.setTimeout(8000);
-    const int code = http.GET();
+    const int code = transport.get(http, "companion/weather");
+    bool parsed = false;
     if (code == HTTP_CODE_OK) {
         String payload = http.getString();
-        if (parse_weather_json(payload.c_str(), out)) {
-            http.end();
-            return true;
-        } else {
-            Serial.println("[companion/weather] response parse failed");
-        }
+        parsed = parse_weather_json(payload.c_str(), out);
+        if (!parsed) Serial.println("[companion/weather] response parse failed");
     } else {
         Serial.printf("[companion/weather] GET failed (%d)\n", code);
     }
     http.end();
-    return false;
+    Serial.printf("[companion/weather] stack_hwm=%u/%u\n",
+                  static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)),
+                  static_cast<unsigned>(TASK_STACK_BYTES));
+    return parsed;
 #else
     (void)city;
     (void)out;

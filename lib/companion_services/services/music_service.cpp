@@ -11,12 +11,27 @@
 #include <Arduino.h>
 #include <HTTPClient.h>
 #include <WiFi.h>
+
+#include "net/http_transport.h"
 #endif
 
 namespace companion {
 namespace services {
 
 namespace {
+
+// One HTTPS search to the Worker, verified handshake included, runs on this
+// stack; its low-water mark is logged after every search.
+constexpr uint32_t TASK_STACK_BYTES = 8192;
+
+#if defined(ARDUINO)
+void log_stack()
+{
+    Serial.printf("[companion/music] stack_hwm=%u/%u\n",
+                  static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)),
+                  static_cast<unsigned>(TASK_STACK_BYTES));
+}
+#endif
 
 bool url_encode_query(const char* input, char* output, size_t capacity)
 {
@@ -56,7 +71,7 @@ void MusicService::begin()
     TaskHandle_t task = nullptr;
     const BaseType_t created = xTaskCreatePinnedToCore(
         [](void* arg) { static_cast<MusicService*>(arg)->run_task(); },
-        "companion_music", 8192, this, 1, &task, 0);
+        "companion_music", TASK_STACK_BYTES, this, 1, &task, 0);
     if (created != pdPASS || !task) {
         Serial.println("[companion/music] task creation failed");
         vSemaphoreDelete(m_mutex);
@@ -147,18 +162,21 @@ void MusicService::fetch_once(const char* query, core::MusicTrackItem* items,
                            backend_base_url(), encoded);
     if (n <= 0 || static_cast<size_t>(n) >= sizeof(url)) return;
 
+    net::HttpTransport transport;  // declared first: outlives `http`
     HTTPClient http;
-    if (!http.begin(url)) return;
+    if (!transport.begin(http, url)) return;
     http.setConnectTimeout(3000);
     http.setTimeout(10000);
-    const int code = http.GET();
+    const int code = transport.get(http, "companion/music");
     if (code != HTTP_CODE_OK) {
         Serial.printf("[companion/music] GET failed (%d)\n", code);
         http.end();
+        log_stack();
         return;
     }
     const String payload = http.getString();
     http.end();
+    log_stack();
     bool success = false;
     if (!detail::json_bool(payload.c_str(), "success", success) || !success) {
         error = core::MusicError::NO_RESULTS;
