@@ -198,6 +198,9 @@ private:
     bool _speaking        = false;
     bool _speech_ending   = false;
     bool _heard_audio     = false;
+    // Unanswered tool calls form a barrier: pre-result audio must be dropped,
+    // never held on the network task that still has to send their results.
+    char _pending_tool_ids[kCommandQueue][sizeof(ToolCall::id)] = {};
     uint32_t _speech_epoch = 0;
     Failure _closed_by    = Failure::None;  // set by a close frame
     bool _stream_failed   = false;          // set by the parser or a send from a callback
@@ -229,6 +232,9 @@ private:
     void emitStage(Stage stage);
     void emitTool(const ToolRequest& request);
     void emitText(LiveEvent::Type type, const char* text, std::size_t length);
+    bool rememberPendingTool(const char* id);
+    void forgetPendingTool(const char* id);
+    bool hasPendingTools() const;
 
     // LiveListener
     void onSetupComplete() override;

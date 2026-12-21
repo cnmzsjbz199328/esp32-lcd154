@@ -794,6 +794,62 @@ static void testLinkSpeech()
     CHECK(rig.link.idle());
 }
 
+static void testLinkToolAudioBarrier()
+{
+    // A recommendation may speak before open_app, then already have more
+    // audio in flight when the UI pauses playback for the tool. That audio
+    // must not block the network thread from sending the queued tool result.
+    const std::vector<int16_t> prelude(24, 111);
+    const std::vector<int16_t> stale(24, 222);
+    const std::vector<int16_t> confirmed(24, 333);
+    auto audio = [](const std::vector<int16_t>& samples) {
+        return R"({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":")" +
+               base64Audio(samples) + R"("}}]}}})";
+    };
+    Rig rig;
+    rig.server.on_message = [&](FakeServer& s, const std::string& message) {
+        if (message.find("\"toolResponse\"") != std::string::npos) {
+            s.sendText(audio(confirmed));
+            s.sendText(R"({"serverContent":{"turnComplete":true}})");
+        } else {
+            s.sendText(audio(prelude));
+            s.sendText(R"({"toolCall":{"functionCalls":[{"id":"music-1","name":"open_app","args":{"app":"Music","query":"Yellow Coldplay"}}]}})");
+        }
+    };
+    CHECK(rig.connect().type == LiveEvent::Ready);
+    rig.link.playTo(rig.ring.restart());
+    rig.link.sendText("recommend and play a song");
+    CHECK(rig.until({LiveEvent::FirstAudio}).type == LiveEvent::FirstAudio);
+    CHECK(rig.until({LiveEvent::ToolPending}).type == LiveEvent::ToolPending);
+    ToolRequest request;
+    CHECK(rig.link.nextTool(request) && std::string(request.call.id) == "music-1");
+
+    // Same pause/clear sequence as Conversation::handleTool().
+    rig.link.playTo(LinkPort::kHoldAudio);
+    const uint32_t after_tool = rig.ring.restart();
+    {
+        std::lock_guard<std::mutex> lock(rig.server.mutex);
+        rig.server.sendText(audio(stale));
+        rig.server.sendText(R"({"serverContent":{"outputTranscription":{"text":"unconfirmed"}}})");
+    }
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!rig.locked<bool>([](FakeServer& s) { return s.out.empty(); }) &&
+           std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    ToolResult result;
+    rig.link.sendToolResult(request.call, result);
+    CHECK(rig.until({LiveEvent::FirstAudio}, 1000).type == LiveEvent::FirstAudio);
+    rig.link.playTo(after_tool);
+    CHECK(rig.until({LiveEvent::TurnComplete}, 1000).type == LiveEvent::TurnComplete);
+    std::vector<int16_t> heard(confirmed.size() + stale.size());
+    const int count = rig.ring.read(after_tool, heard.data(), heard.size());
+    CHECK(count == static_cast<int>(confirmed.size()));
+    heard.resize(static_cast<std::size_t>(count));
+    CHECK(heard == confirmed);
+    CHECK(rig.count(LiveEvent::FirstAudio) == 2 && rig.count(LiveEvent::OutputText) == 0);
+    CHECK(rig.count(LiveEvent::Closed) == 0 && rig.link.handshakes() == 1);
+}
+
 static void testLinkLog()
 {
     // A close reason that echoes a key must not reach the log.
@@ -1043,6 +1099,7 @@ int main()
                  {"link rejects", testLinkRejects},
                  {"link budget", testLinkBudget},
                  {"link speech", testLinkSpeech},
+                 {"link tool audio barrier", testLinkToolAudioBarrier},
                  {"link log", testLinkLog},
                  {"resampler", testResampler},
                  {"config", testConfig},

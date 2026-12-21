@@ -215,6 +215,7 @@ void LiveLink::run()
 Failure LiveLink::runSession()
 {
     _ready = _speaking = _speech_ending = _heard_audio = false;
+    std::memset(_pending_tool_ids, 0, sizeof(_pending_tool_ids));
     _closed_by     = Failure::None;
     _stream_failed = false;
     _parser.reset();
@@ -408,8 +409,10 @@ bool LiveLink::execute(const Command& command)
             return sendMessage(buildText(reinterpret_cast<char*>(_send), kMessageBufferSize, command.text));
         case Command::ToolResponse:
             _heard_audio = false;
-            return sendMessage(buildToolResponse(reinterpret_cast<char*>(_send), kMessageBufferSize, command.id,
-                                                 command.text, command.result));
+            if (!sendMessage(buildToolResponse(reinterpret_cast<char*>(_send), kMessageBufferSize, command.id,
+                                               command.text, command.result))) return false;
+            forgetPendingTool(command.id);
+            return true;
         default:
             return true;
     }
@@ -548,6 +551,11 @@ void LiveLink::onSetupComplete()
 
 void LiveLink::onAudio(const int16_t* samples, std::size_t count)
 {
+    // The UI stops pre-tool audio and switches to kHoldAudio. Waiting here
+    // would deadlock: exchange() cannot execute its queued ToolResponse until
+    // this parser callback returns. Anything arriving before the result was
+    // sent cannot confirm the tool's outcome, so discard it instead.
+    if (hasPendingTools()) return;
     if (!_heard_audio) {
         _heard_audio = true;
         emit(LiveEvent::FirstAudio);
@@ -573,11 +581,48 @@ void LiveLink::onInputText(const char* text, std::size_t length)
 
 void LiveLink::onOutputText(const char* text, std::size_t length)
 {
+    if (hasPendingTools()) return;
     emitText(LiveEvent::OutputText, text, length);
+}
+
+bool LiveLink::rememberPendingTool(const char* id)
+{
+    if (!id[0]) return false;  // there is no valid response without an id
+    for (const auto& pending : _pending_tool_ids) {
+        if (std::strcmp(pending, id) == 0) return true;
+    }
+    for (auto& pending : _pending_tool_ids) {
+        if (!pending[0]) {
+            std::strncpy(pending, id, sizeof(pending) - 1);
+            return true;
+        }
+    }
+    return false;
+}
+
+void LiveLink::forgetPendingTool(const char* id)
+{
+    for (auto& pending : _pending_tool_ids) {
+        if (std::strcmp(pending, id) == 0) pending[0] = '\0';
+    }
+}
+
+bool LiveLink::hasPendingTools() const
+{
+    for (const auto& pending : _pending_tool_ids) {
+        if (pending[0]) return true;
+    }
+    return false;
 }
 
 void LiveLink::onToolCall(const ToolCall& call)
 {
+    if (!rememberPendingTool(call.id)) {
+        os::logLine("[gemini] tool barrier rejected");
+        _closed_by = Failure::Protocol;
+        return;
+    }
+    _heard_audio = false;
     ToolRequest request;
     request.session = _session;
     request.call    = call;
@@ -586,6 +631,7 @@ void LiveLink::onToolCall(const ToolCall& call)
 
 void LiveLink::onToolCancel(const char* id)
 {
+    forgetPendingTool(id);
     ToolRequest request;
     request.session = _session;
     request.cancel  = true;

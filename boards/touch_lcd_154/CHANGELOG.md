@@ -21,6 +21,12 @@ otadata 未变，自检 10 PASS / 4 WARN / 0 FAIL。实际调暗仍未测，待�
 用户随后补充确认：播放歌曲后退出 Music、重新打开 Gemini 没有问题；该路径验收通过，
 与此前一次重进 Ready 的串口证据一致。新版实际调暗仍待反馈。
 
+28cefd55 之后：工具调用前后仍有模型音频在途时，UI 切到 `kHoldAudio`，原 `onAudio()`
+在网络线程上等待，排队的 ToolResponse 发不出去而卡住。LiveLink 现以未答复的工具 id 为屏障，
+丢弃结果发出前的音频/字幕，结果发出或服务端取消后解除。主机测试 core 333,530、
+link 2,519（含新增 tool audio barrier）、backlight 与 native 52/52 通过；设备构建成功
+（RAM 102,776 B、Flash 1,993,761 B）。未烧录，真机未测。
+
 The Home entry at index 6 is now Gemini Agent: Gemini Live voice and text
 chat with subtitles, brightness/volume/status/orientation/records/app/WiFi-scan
 tools, three API key slots with project-grouped cooldowns, at most two
