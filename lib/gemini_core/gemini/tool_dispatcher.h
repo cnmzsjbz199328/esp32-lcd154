@@ -57,6 +57,11 @@ public:
     }
     void cancel(const char* id);
 
+    /// False when handle() would drop the call: outside a turn, without an id,
+    /// cancelled, or an earlier call with the same id is still running.
+    bool accepts(const ToolCall& call) const;
+    /// True while the running job for this call id will still be answered.
+    bool answering(const char* id) const;
     Outcome handle(const ToolCall& call, ToolResult& result);
     /// True when the job behind an earlier Started is over and still of
     /// interest. Fills in the id and the name of its call, and the result.
@@ -106,7 +111,11 @@ private:
     bool _job_wanted                   = false;
     char _job_id[sizeof(ToolCall::id)] = {};
 
-    Entry* find(const char* id);
+    const Entry* find(const char* id) const;
+    Entry* find(const char* id)
+    {
+        return const_cast<Entry*>(static_cast<const ToolDispatcher&>(*this).find(id));
+    }
     Entry& remember(const char* id);
     void store(const Entry& entry, const ToolResult& result);
 

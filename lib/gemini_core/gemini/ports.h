@@ -56,6 +56,9 @@ public:
     virtual void endSpeech()                                                    = 0;
     virtual void sendText(const char* text)                                     = 0;
     virtual void sendToolResult(const ToolCall& call, const ToolResult& result) = 0;
+    /// This call will never be answered (nullptr: none of those still open),
+    /// so reply audio must stop waiting for its result.
+    virtual void releaseTool(const char* id) = 0;
     /// Ring epoch that reply audio goes to, or kDropAudio / kHoldAudio.
     virtual void playTo(uint32_t ring_epoch)    = 0;
     virtual bool nextEvent(LiveEvent& event)    = 0;

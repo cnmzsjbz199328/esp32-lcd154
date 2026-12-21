@@ -173,6 +173,18 @@ void LiveLink::sendToolResult(const ToolCall& call, const ToolResult& result)
     post(command);
 }
 
+void LiveLink::releaseTool(const char* id)
+{
+    if (id && !id[0]) return;  // names no call; an empty id would mean all of them
+    // Queued, not applied here: in order with the commands around it, so the
+    // release at the end of one turn cannot clear a call of the next.
+    Command command;
+    command.type    = Command::ReleaseTool;
+    command.session = _wanted_session;
+    if (id) std::strncpy(command.id, id, sizeof(command.id) - 1);
+    post(command);
+}
+
 /* -------------------------------- Link task ------------------------------- */
 
 void LiveLink::run()
@@ -412,6 +424,13 @@ bool LiveLink::execute(const Command& command)
             if (!sendMessage(buildToolResponse(reinterpret_cast<char*>(_send), kMessageBufferSize, command.id,
                                                command.text, command.result))) return false;
             forgetPendingTool(command.id);
+            return true;
+        case Command::ReleaseTool:
+            if (command.id[0]) {
+                forgetPendingTool(command.id);
+            } else {
+                std::memset(_pending_tool_ids, 0, sizeof(_pending_tool_ids));
+            }
             return true;
         default:
             return true;

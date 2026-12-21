@@ -850,6 +850,52 @@ static void testLinkToolAudioBarrier()
     CHECK(rig.count(LiveEvent::Closed) == 0 && rig.link.handshakes() == 1);
 }
 
+static void testLinkToolRelease()
+{
+    // Calls the app will never answer: once released, the barrier no longer
+    // drops reply audio, and no response is sent for them.
+    const std::vector<int16_t> reply(24, 444);
+    Rig rig;
+    rig.server.on_message = [&](FakeServer& s, const std::string& message) {
+        if (message.find("call-one") != std::string::npos) {
+            s.sendText(R"({"toolCall":{"functionCalls":[{"id":"late-1","name":"get_status","args":{}}]}})");
+        } else if (message.find("call-two") != std::string::npos) {
+            s.sendText(R"({"toolCall":{"functionCalls":[{"id":"late-2","name":"get_status","args":{}},)"
+                       R"({"id":"late-3","name":"get_status","args":{}}]}})");
+        } else if (message.find("speak") != std::string::npos) {
+            s.sendText(R"({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":")" +
+                       base64Audio(reply) + R"("}}]}}})");
+            s.sendText(R"({"serverContent":{"turnComplete":true}})");
+        }
+    };
+    CHECK(rig.connect().type == LiveEvent::Ready);
+    auto heardReply = [&](const char* call, const char* release, int calls) {
+        const uint32_t epoch = rig.ring.restart();
+        rig.link.playTo(epoch);
+        rig.link.sendText(call);
+        for (int i = 0; i < calls; ++i) {
+            CHECK(rig.until({LiveEvent::ToolPending}).type == LiveEvent::ToolPending);
+            ToolRequest request;
+            CHECK(rig.link.nextTool(request) && std::string(request.call.id).rfind("late-", 0) == 0);
+        }
+        rig.link.releaseTool(release);
+        rig.link.sendText("speak");  // queued after the release, so its reply is too
+        CHECK(rig.until({LiveEvent::FirstAudio}, 1000).type == LiveEvent::FirstAudio);
+        CHECK(rig.until({LiveEvent::TurnComplete}, 1000).type == LiveEvent::TurnComplete);
+        std::vector<int16_t> heard(reply.size() * 2);
+        const int count = rig.ring.read(epoch, heard.data(), heard.size());
+        heard.resize(count > 0 ? static_cast<std::size_t>(count) : 0);
+        return heard == reply;
+    };
+    CHECK(heardReply("call-one", "late-1", 1));
+    CHECK(heardReply("call-two", nullptr, 2));  // every call still open at once
+    CHECK(rig.locked<bool>([](FakeServer& s) {
+        return std::none_of(s.messages.begin(), s.messages.end(),
+                            [](const std::string& m) { return m.find("\"toolResponse\"") != std::string::npos; });
+    }));
+    CHECK(rig.count(LiveEvent::Closed) == 0 && rig.link.handshakes() == 1);
+}
+
 static void testLinkLog()
 {
     // A close reason that echoes a key must not reach the log.
@@ -1100,6 +1146,7 @@ int main()
                  {"link budget", testLinkBudget},
                  {"link speech", testLinkSpeech},
                  {"link tool audio barrier", testLinkToolAudioBarrier},
+                 {"link tool release", testLinkToolRelease},
                  {"link log", testLinkLog},
                  {"resampler", testResampler},
                  {"config", testConfig},

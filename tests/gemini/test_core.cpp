@@ -881,6 +881,7 @@ struct FakeLink : LinkPort {
     std::deque<LiveEvent> events;
     std::deque<ToolRequest> tools;
     ToolResult last_result;
+    std::vector<std::string> released;  // "*" for every call still open
 
     void connect(uint32_t id) override
     {
@@ -908,6 +909,10 @@ struct FakeLink : LinkPort {
     {
         last_result = result;
         log += std::string("result:") + result.status + ";";
+    }
+    void releaseTool(const char* id) override
+    {
+        released.push_back(id ? id : "*");
     }
     void playTo(uint32_t epoch) override
     {
@@ -1032,6 +1037,7 @@ struct Chat {
         link.push(LiveEvent::Ready);
         step();
         link.log.clear();
+        link.released.clear();
     }
     void open()
     {
@@ -1165,6 +1171,77 @@ static void testConversationTools()
     chat.link.tools.push_front(ToolRequest());  // from the old session, just too late to be drained
     chat.step();
     CHECK(chat.screen.percent == 30);
+}
+
+static void testConversationToolRelease()
+{
+    // A call that will never be answered must release the link's barrier,
+    // or every later reply in the session is dropped as "before the result".
+    using Strings = std::vector<std::string>;
+
+    // Outside a turn, while the last reply still plays: drained, released and
+    // not run; the reply keeps playing; the next turn runs only its own call.
+    Chat late;
+    late.open();
+    CHECK(late.talk.sendText("hello", late.now));
+    late.hear();
+    late.link.push(LiveEvent::TurnComplete);
+    late.step();
+    CHECK(late.audio.finishing && late.talk.phase() == Chat::Phase::Playing);
+    CHECK((late.link.released == Strings{"*"}));  // the end of every turn
+    late.link.released.clear();
+    late.link.dim("late");
+    late.step();
+    CHECK(late.link.tools.empty() && late.screen.percent == 60);
+    CHECK((late.link.released == Strings{"late"}) && late.link.log.find("result:") == std::string::npos);
+    CHECK(late.audio.mode == FakeAudio::Speaker && late.link.play == late.audio.epoch);
+    late.finish();
+    late.link.released.clear();
+    CHECK(late.talk.sendText("darker", late.now));
+    late.link.dim("own");
+    late.step();
+    CHECK(late.screen.percent == 50 && late.link.log.find("result:ok;") != std::string::npos);
+    CHECK(late.link.released.empty());
+
+    // Cancelled, then sent once more: refused and released, the reply goes on.
+    Chat again;
+    again.open();
+    CHECK(again.talk.sendText("hi", again.now));
+    again.hear();
+    ToolRequest cancel;
+    cancel.session = again.link.session;
+    cancel.cancel  = true;
+    std::strcpy(cancel.call.id, "x");
+    again.link.tools.push_back(cancel);
+    again.link.push(LiveEvent::ToolPending);
+    again.link.dim("x");
+    again.step();
+    CHECK(again.screen.percent == 60 && again.link.log.find("result:") == std::string::npos);
+    CHECK((again.link.released == Strings{"x"}));
+    CHECK(again.audio.mode == FakeAudio::Speaker && again.link.play == again.audio.epoch);
+    CHECK(again.talk.phase() == Chat::Phase::Playing);
+    CHECK(again.talk.cancel(again.now));  // a dropped turn releases the rest
+    CHECK((again.link.released == Strings{"x", "*"}));
+
+    // Repeated while its job runs: the job answers both, so nothing is released.
+    // The grace then runs out first: the job is given up, and released.
+    Chat scan;
+    scan.open();
+    CHECK(scan.talk.sendText("scan", scan.now));
+    scan.link.ask("s", "scan_wifi", "{}");
+    scan.step();
+    CHECK(scan.screen.jobs.size() == 1 && scan.talk.notice() == Chat::Notice::Working);
+    scan.link.ask("s", "scan_wifi", "{}");
+    scan.step();
+    CHECK(scan.screen.jobs.size() == 1 && scan.link.released.empty());
+    scan.link.push(LiveEvent::TurnComplete);  // the part before the call
+    scan.step();
+    CHECK(scan.talk.phase() == Chat::Phase::Waiting && scan.link.released.empty());
+    scan.step(Conversation::kToolGraceMs + 100);
+    CHECK(scan.talk.phase() == Chat::Phase::Ready && (scan.link.released == Strings{"*"}));
+    scan.screen.card_done = true;
+    scan.step();
+    CHECK(scan.link.log.find("result:") == std::string::npos);
 }
 
 static void testConversationSettings()
@@ -1559,6 +1636,7 @@ int main()
                  {"provisioning", testProvisioning},
                  {"chat voice", testConversationVoice},
                  {"chat tools", testConversationTools},
+                 {"chat tool release", testConversationToolRelease},
                  {"chat settings", testConversationSettings},
                  {"chat launch", testConversationLaunch},
                  {"chat interruptions", testConversationInterruptions},

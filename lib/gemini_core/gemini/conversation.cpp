@@ -209,6 +209,7 @@ void Conversation::dropTurn()
 {
     _link.playTo(LinkPort::kDropAudio);
     _tools.endTurn();
+    _link.releaseTool(nullptr);  // a call left open now is never answered
     _audio.halt();
     _turn_open    = false;
     _speaker_on   = false;
@@ -256,6 +257,8 @@ void Conversation::completeTurn(uint32_t now)
     _turn_open   = false;
     _grace_until = 0;
     _tools.endTurn();
+    // E.g. a scan still running when the grace runs out: its job is given up.
+    _link.releaseTool(nullptr);
     ++_turns;
     ++_revision;
     if (_speaker_on) {
@@ -280,6 +283,13 @@ void Conversation::handleTool(uint32_t session, uint32_t now)
         _tools.cancel(request.call.id);
         return;
     }
+    if (!_tools.accepts(request.call)) {
+        // Stale, cancelled, a repeat or outside a turn: nothing runs, so the
+        // reply being played stays. Unless the running job for this id still
+        // answers it, no result will come and the link must stop waiting.
+        if (!_tools.answering(request.call.id)) _link.releaseTool(request.call.id);
+        return;
+    }
     // Anything said before the tool ran cannot know its outcome.
     if (_speaker_on) {
         _audio.halt();
@@ -289,9 +299,8 @@ void Conversation::handleTool(uint32_t session, uint32_t now)
     _answer.clear();
 
     ToolResult result;
-    const auto outcome = _tools.handle(request.call, result);
-    if (outcome == ToolDispatcher::Outcome::Dropped) return;
-    _awaiting_result = true;
+    const auto outcome = _tools.handle(request.call, result);  // never Dropped after accepts()
+    _awaiting_result   = true;
     setPhase(Phase::Waiting);
     if (outcome == ToolDispatcher::Outcome::Started) {
         setNotice(Notice::Working);
@@ -354,7 +363,12 @@ void Conversation::handle(const LiveEvent& event, uint32_t now)
         default:
             break;
     }
-    if (!_turn_open) return;
+    if (!_turn_open) {
+        // No call is answered outside a turn, but it must still leave the queue
+        // (or the next turn would run it) and release the link's barrier.
+        if (event.type == LiveEvent::ToolPending) handleTool(event.session, now);
+        return;
+    }
 
     _deadline = now + kReplyTimeoutMs;
     if (_first_event_ms < 0 && (_phase == Phase::Waiting || _phase == Phase::Playing) &&

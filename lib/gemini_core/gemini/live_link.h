@@ -136,6 +136,7 @@ public:
     void endSpeech() override;
     void sendText(const char* text) override;
     void sendToolResult(const ToolCall& call, const ToolResult& result) override;
+    void releaseTool(const char* id) override;
     void playTo(uint32_t ring_epoch) override
     {
         _play_epoch = ring_epoch;
@@ -151,7 +152,7 @@ public:
 
 private:
     struct Command {
-        enum Type : uint8_t { Wake, BeginSpeech, EndSpeech, Text, ToolResponse };
+        enum Type : uint8_t { Wake, BeginSpeech, EndSpeech, Text, ToolResponse, ReleaseTool };
         Type type        = Wake;
         uint32_t session = 0;
         uint32_t epoch   = 0;
@@ -200,6 +201,8 @@ private:
     bool _heard_audio     = false;
     // Unanswered tool calls form a barrier: pre-result audio must be dropped,
     // never held on the network task that still has to send their results.
+    // An id leaves with its sent result, a server cancellation, releaseTool()
+    // or the end of the session.
     char _pending_tool_ids[kCommandQueue][sizeof(ToolCall::id)] = {};
     uint32_t _speech_epoch = 0;
     Failure _closed_by    = Failure::None;  // set by a close frame

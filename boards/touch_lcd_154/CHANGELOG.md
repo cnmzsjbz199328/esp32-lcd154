@@ -27,6 +27,13 @@ otadata 未变，自检 10 PASS / 4 WARN / 0 FAIL。实际调暗仍未测，待�
 link 2,519（含新增 tool audio barrier）、backlight 与 native 52/52 通过；设备构建成功
 （RAM 102,776 B、Flash 1,993,761 B）。未烧录，真机未测。
 
+补充：屏障此前只在结果发出或服务端取消时解除。不会被答复的调用（回合外到达、取消后重发、
+回合结束时仍在运行的 WiFi 扫描）会让该会话之后的音频一直被丢。现由 Conversation 在放弃调用时
+通过 `releaseTool()` 解除（回合结束时全部解除；同 id 作业仍在运行则保留）；被放弃的调用不再打断
+正在播放的回复，回合外的调用也不会留到下一回合执行。主机测试 core 333,575、link 2,530、
+backlight 与 native 52/52 通过，去掉解除的负对照超时失败；设备构建成功（Flash 1,994,109 B）。
+未烧录，真机未测。
+
 The Home entry at index 6 is now Gemini Agent: Gemini Live voice and text
 chat with subtitles, brightness/volume/status/orientation/records/app/WiFi-scan
 tools, three API key slots with project-grouped cooldowns, at most two

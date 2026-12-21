@@ -149,7 +149,7 @@ void ToolDispatcher::beginTurn()
     _launch    = Launch();
 }
 
-ToolDispatcher::Entry* ToolDispatcher::find(const char* id)
+const ToolDispatcher::Entry* ToolDispatcher::find(const char* id) const
 {
     for (auto& entry : _history) {
         if (entry.id[0] && same(entry.id, id)) return &entry;
@@ -185,13 +185,24 @@ void ToolDispatcher::cancel(const char* id)
     if (_job_running && same(_job_id, id)) _job_wanted = false;
 }
 
-ToolDispatcher::Outcome ToolDispatcher::handle(const ToolCall& call, ToolResult& result)
+bool ToolDispatcher::accepts(const ToolCall& call) const
 {
     // Without a usable id there is nothing to answer to and nothing to dedupe on.
-    if (!_turn_open || call.id[0] == '\0') return Outcome::Dropped;
+    if (!_turn_open || call.id[0] == '\0') return false;
+    const Entry* seen = find(call.id);
+    return !seen || !(seen->cancelled || seen->running);
+}
+
+bool ToolDispatcher::answering(const char* id) const
+{
+    return _job_running && _job_wanted && same(_job_id, id);
+}
+
+ToolDispatcher::Outcome ToolDispatcher::handle(const ToolCall& call, ToolResult& result)
+{
+    if (!accepts(call)) return Outcome::Dropped;
 
     if (Entry* seen = find(call.id)) {
-        if (seen->cancelled || seen->running) return Outcome::Dropped;
         result        = ToolResult();
         result.reason = "already_done";  // unless the result itself is still there
         for (int i = 0; i < kResults; ++i) {
