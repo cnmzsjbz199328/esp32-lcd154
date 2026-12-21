@@ -186,10 +186,25 @@ macros aren't defined — missing credentials isn't a hardware fault.
 
 ## In-flight work
 
-`docs/XIAOZHI_PORT_PLAN.md` is a Phase 1 plan (not yet implemented) for
-porting a protocol-only subset of XiaoZhi AI voice-assistant integration
-(activation/binding/WebSocket session, no wake-word/AEC audio pipeline) onto
-this board, referencing the `wickenzh/ESP32-S3-RLCD-4.2` project's module
-boundaries. Read it before starting any `xiaozhi_*` work — it also records
-open questions (server endpoint, whether the official protocol supports a
-text-only session) that need answers before implementation starts.
+**Gemini Agent** (`docs/GEMINI_AGENT_PORT_PLAN.md`) replaced XiaoZhi in the
+Home launcher. Read the plan, especially §9 (keys and model routing) and §11
+(flashing rules), before touching any `gemini_*` code:
+
+- `lib/gemini_core/gemini/` is plain C++17 shared with the PC host tests
+  (`make -C tests/gemini test`); it must not include Arduino, FreeRTOS or
+  board headers. The OS, socket and device are behind `os_port.h`,
+  `SessionIo`/`Network` (`live_link.h`) and `DevicePort`.
+- Board adapters are `boards/touch_lcd_154/gemini_*.cpp`; the app's
+  touch/button/BLE input all go through `gemini_app_key()`/`_touch()`/`_text()`.
+- TLS trusts the embedded Mozilla root bundle
+  (`boards/touch_lcd_154/certs/`, regenerate with
+  `tools/gemini/gen_crt_bundle.py`); Arduino 2.0.17 ships none. Never add
+  `setInsecure()` or an empty-CA path.
+- Keys live only in NVS namespace `ecp_gemini`, written over USB by
+  `tools/gemini/provision_key.py` while Gemini's settings page is open. Never
+  put a key in the repo, firmware, logs or a command line; scan with
+  `tools/gemini/check_no_keys.py` before handing over an image.
+- The firmware build uses `-std=gnu++17`; `env:native` stays C++11.
+
+The old `xiaozhi_*.cpp` files are excluded from the build and kept only for
+reference; the board's `xz_cfg` NVS binding is deliberately left untouched.

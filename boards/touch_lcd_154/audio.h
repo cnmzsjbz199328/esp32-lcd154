@@ -15,7 +15,14 @@ bool   bsp_audio_init(uint32_t sample_rate = 16000, int volume = 75);
 /* ⚠️ 有并发任务时不要调 —— i2s_driver_uninstall() 会卡死在 spinlock，
  * 详见 audio.cpp 里这个函数上方的注释。换采样率更不要用 deinit+init。 */
 void   bsp_audio_deinit(void);
+/* 0..100 %, where 100 % is the DAC at 0 dB and never above it (es8311_volume.h).
+ * It used to reach +32 dB of digital gain above 75 %, which clipped loud audio. */
 void   bsp_audio_set_volume(int volume);
+/* Reads the volume back from the ES8311 register: the percent last set when the
+ * register holds what it maps to, otherwise the nearest percent for the register.
+ * False if the codec is not there or the I2C read failed. Used where a change
+ * must be confirmed, e.g. Gemini tools. */
+bool   bsp_audio_get_volume(int* volume);
 void   bsp_audio_amp(bool on);
 size_t bsp_audio_write_mono(const int16_t* samples, size_t count);
 /* Blocking interleaved-stereo write for worker tasks. `frame_count` counts

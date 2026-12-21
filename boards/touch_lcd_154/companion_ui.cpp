@@ -31,18 +31,20 @@ public:
         if (!m_started) {
             m_canvas.begin();
             load_reminders_once();
-            m_diag.begin();
-            m_music.begin();
-            m_radio.begin();
-            if (!bsp_mp3_start()) {
-                Serial.println("[companion/mp3] decoder worker unavailable");
-            }
+            // Services and decoders start on their first actual request.
+            // Visiting a companion page must not reserve every worker stack.
             m_started = true;
         }
+        m_router.getRadioApp().setBrowseAutoCommit(false);
         m_router.switchApp(app);
+        m_radio_generation = 0;
+        m_radio_play_seq = 0;
+        m_radio_trace = 0xFFFFFFFFU;
         m_last_radio_state = core::RadioPlaybackState::STOPPED;
         m_radio_request_seq = 0;
         m_radio_request_preset[0] = '\0';
+        m_radio_connect_pending = false;
+        m_radio_last_switch_ms = millis() - SWITCH_DEBOUNCE_MS;  // first connect is immediate
         m_last_update_ms = millis();
         m_last_render_ms = 0;
         m_exit_requested = false;
@@ -84,6 +86,10 @@ public:
         if (!m_started) return;
 
         if (intent.type == core::IntentType::LONG_PRESS) {
+            if (m_router.getActiveAppID() == apps::AppID::RADIO && m_router.getRadioApp().onBack()) {
+                m_dirty = true;
+                return;
+            }
             m_exit_requested = true;
             return;
         }
@@ -122,6 +128,8 @@ public:
         }
     }
 
+    uint8_t radioCategory() const { return m_router.getRadioApp().category(); }
+
     bool musicAwaitingQuery() const {
         return m_router.getMusicApp().getState() == core::MusicState::IDLE_LISTENING;
     }
@@ -143,99 +151,131 @@ public:
 
 private:
     void update_radio() {
-        auto& manager = m_router.getRadioApp().getRadioManagerMutable();
+        auto& app = m_router.getRadioApp();
+        auto& manager = app.getRadioManagerMutable();
         const bool active = m_router.getActiveAppID() == apps::AppID::RADIO;
+        if (!active) return;
+        const uint32_t now = millis();
+        if (manager.shouldRetry()) manager.beginConnect();
+        auto state = manager.getPlaybackState();
 
-        // A resolve came back: hand the stream URL to the shared decoder
-        // channel instead of declaring the stream ready ourselves. Readiness
-        // now comes from the decoder actually producing audio, below.
+        // A generation identifies one connect attempt, even for the same station.
+        // Invalidate old resolve/decoder results before observing their state.
+        if (state == core::RadioPlaybackState::CONNECTING &&
+            manager.connectionSequence() != m_radio_generation) {
+            m_radio_generation = manager.connectionSequence();
+            m_radio_request_seq = 0;
+            m_radio_play_seq = 0;
+            app.setAudioInfo(apps::RadioAudioInfo{});
+            app.setEpisodeTitle("");
+            if (bsp_mp3_owner() == core::AudioOwner::RADIO) bsp_mp3_stop(core::AudioOwner::RADIO);
+            strncpy(m_radio_request_preset, manager.getActivePreset().id, sizeof(m_radio_request_preset) - 1);
+            m_radio_request_preset[sizeof(m_radio_request_preset) - 1] = 0;
+            m_radio_resolve_due_ms = now - m_radio_last_switch_ms >= SWITCH_DEBOUNCE_MS
+                ? now : now + SWITCH_DEBOUNCE_MS;
+            m_radio_last_switch_ms = now;
+            m_radio_connect_pending = true;
+        }
+        if (state == core::RadioPlaybackState::CONNECTING && WiFi.status() != WL_CONNECTED) {
+            manager.onStreamError(core::RadioError::NO_NETWORK);
+            state = manager.getPlaybackState();
+        }
+        if (m_radio_connect_pending) {
+            if (state != core::RadioPlaybackState::CONNECTING) m_radio_connect_pending = false;
+            else if (static_cast<int32_t>(now - m_radio_resolve_due_ms) >= 0) {
+                m_radio_connect_pending = false;
+                m_radio_request_seq = m_radio.requestResolve(m_radio_request_preset);
+                Serial.printf("[companion/radio] request %s seq=%u\n", m_radio_request_preset,
+                              static_cast<unsigned>(m_radio_request_seq));
+                if (!m_radio_request_seq) manager.onStreamError(core::RadioError::SERVER_ERROR);
+            }
+        }
         companion::services::RadioResolveResult result{};
         while (m_radio.consume(result)) {
-            if (!active || result.request_seq != m_radio_request_seq ||
+            if (!m_radio_request_seq || result.request_seq != m_radio_request_seq ||
                 strcmp(result.preset_id, manager.getActivePreset().id) != 0 ||
-                manager.getPlaybackState() != core::RadioPlaybackState::CONNECTING) {
-                continue;
-            }
-            if (result.error != core::RadioError::NONE) {
-                manager.onStreamError(result.error);
-            } else {
-                const uint8_t next_idx = m_radio_source_idx ^ 1;
-                m_radio_sources[next_idx].reset(result.stream_url);
-                if (!bsp_mp3_play_source(&m_radio_sources[next_idx], core::AudioOwner::RADIO)) {
-                    manager.onStreamError(core::RadioError::CONNECT_FAILED);
-                } else {
-                    m_radio_source_idx = next_idx;
+                manager.getPlaybackState() != core::RadioPlaybackState::CONNECTING) continue;
+            if (result.error != core::RadioError::NONE) manager.onStreamError(result.error);
+            else {
+                app.setEpisodeTitle(result.episode_title);
+                HttpMp3Source* source = free_source(m_radio_sources);
+                if (!source) manager.onStreamError(core::RadioError::CONNECT_FAILED);
+                else {
+                    source->reset(result.stream_url);
+                    if (bsp_mp3_play_source(source, core::AudioOwner::RADIO)) {
+                        m_radio_play_seq = bsp_mp3_play_sequence();
+                    } else manager.onStreamError(core::RadioError::CONNECT_FAILED);
                 }
             }
+        }
+        state = manager.getPlaybackState();
+        if (m_radio_play_seq && bsp_mp3_play_sequence() == m_radio_play_seq &&
+            (state == core::RadioPlaybackState::CONNECTING || state == core::RadioPlaybackState::PLAYING)) {
+            const auto mp3 = bsp_mp3_state();
+            apps::RadioAudioInfo info;
+            if (mp3 != Mp3State::STARTING) {
+                info.sampleRate = bsp_mp3_sample_rate();
+                info.bitrateKbps = bsp_mp3_bitrate_kbps();
+                info.channels = bsp_mp3_channels();
+                info.bufferPercent = bsp_mp3_buffer_percent();
+                info.starves = bsp_mp3_starves();
+            }
+            app.setAudioInfo(info);
+            // PLAYING in the worker includes its initial buffering interval.
+            // Only actual PCM proves the station is playing.
+            if (mp3 == Mp3State::PLAYING && bsp_mp3_frames_decoded() > 0 && state == core::RadioPlaybackState::CONNECTING) {
+                manager.onStreamReady();
+            }
+            // Ownership is already NONE after a terminal state; use request IDs.
+            if (bsp_mp3_done_sequence() == m_radio_play_seq) {
+                if (mp3 == Mp3State::ERROR_OPEN || mp3 == Mp3State::ERROR_DECODE || mp3 == Mp3State::ERROR_AUDIO) {
+                    core::RadioError error = core::RadioError::CONNECT_FAILED;
+                    switch (bsp_mp3_failure()) {
+                        case Mp3Failure::NO_NETWORK: error = core::RadioError::NO_NETWORK; break;
+                        case Mp3Failure::OFFLINE: error = core::RadioError::STATION_OFFLINE; break;
+                        case Mp3Failure::TIMEOUT: error = core::RadioError::TIMEOUT; break;
+                        case Mp3Failure::UNSUPPORTED: error = core::RadioError::DECODE_FAILED; break;
+                        case Mp3Failure::AUDIO: error = core::RadioError::AUDIO_FAILED; break;
+                        default: break;
+                    }
+                    manager.onStreamError(error);
+                    m_radio_play_seq = 0;
+                } else if (mp3 == Mp3State::DONE) {
+                    manager.onStreamError(core::RadioError::STREAM_ENDED);
+                    m_radio_play_seq = 0;
+                }
+            }
+        }
+        state = manager.getPlaybackState();
+        if (state != core::RadioPlaybackState::CONNECTING && state != core::RadioPlaybackState::PLAYING) {
+            app.clearBuffer();
+            if (bsp_mp3_owner() == core::AudioOwner::RADIO) bsp_mp3_stop(core::AudioOwner::RADIO);
+            m_radio_connect_pending = false;
+            m_radio_play_seq = 0;
+        }
+        const uint32_t trace = static_cast<uint32_t>(app.browsing()) |
+            (static_cast<uint32_t>(app.category()) << 1) | (static_cast<uint32_t>(app.cursor()) << 3) |
+            (static_cast<uint32_t>(state) << 7) | (static_cast<uint32_t>(manager.getLastError()) << 10);
+        if (trace != m_radio_trace) {
+            m_radio_trace = trace;
+            Serial.printf("[radio/ui] page=%u cat=%u sel=%u state=%u err=%u station=%u\n",
+                app.browsing() ? 0U : 1U, app.category(), app.cursor(),
+                static_cast<unsigned>(state), static_cast<unsigned>(manager.getLastError()), manager.getActiveIndex());
             m_dirty = true;
         }
+    }
 
-        // React to the decoder's own state while radio owns the shared audio
-        // channel: first PCM out means the stream is really playing, and any
-        // decode/audio failure or a podcast episode running out both need to
-        // be surfaced as a real error rather than a synthesized one.
-        if (bsp_mp3_owner() == core::AudioOwner::RADIO) {
-            const Mp3State mp3_state = bsp_mp3_state();
-            if (mp3_state != m_last_radio_mp3_state) {
-                if (mp3_state == Mp3State::PLAYING &&
-                    manager.getPlaybackState() == core::RadioPlaybackState::CONNECTING) {
-                    manager.onStreamReady();
-                } else if (mp3_state == Mp3State::ERROR_OPEN ||
-                           mp3_state == Mp3State::ERROR_AUDIO) {
-                    manager.onStreamError(core::RadioError::CONNECT_FAILED);
-                } else if (mp3_state == Mp3State::ERROR_DECODE) {
-                    manager.onStreamError(core::RadioError::DECODE_FAILED);
-                } else if (mp3_state == Mp3State::DONE &&
-                           manager.getPlaybackState() == core::RadioPlaybackState::PLAYING) {
-                    manager.onStreamError(core::RadioError::STREAM_ENDED);
-                }
-                m_dirty = true;
-            }
-            m_last_radio_mp3_state = mp3_state;
+    // A source no decode task can still touch (bsp_mp3_source_busy()). Only
+    // this UI thread passes these slots to bsp_mp3_play_source(), so a free
+    // slot stays free until it is played. bsp_mp3 holds at most two sources
+    // (the one decoding and the latest request), so one of three is always
+    // free and a slow HTTPS open can no longer have its slot reset under it.
+    template <size_t N>
+    static HttpMp3Source* free_source(HttpMp3Source (&slots)[N]) {
+        for (HttpMp3Source& slot : slots) {
+            if (!bsp_mp3_source_busy(&slot)) return &slot;
         }
-
-        // Pause/stop are user- or onExit-driven state changes the decoder does
-        // not know about on its own; release the channel so it stops pulling
-        // bytes for a station nobody is listening to.
-        const core::RadioPlaybackState state = manager.getPlaybackState();
-        if ((state == core::RadioPlaybackState::STOPPED ||
-             state == core::RadioPlaybackState::PAUSED) &&
-            state != m_last_radio_state &&
-            bsp_mp3_owner() == core::AudioOwner::RADIO) {
-            bsp_mp3_stop(core::AudioOwner::RADIO);
-        }
-
-        if (!active) {
-            m_last_radio_state = state;
-            return;
-        }
-        if (manager.shouldRetry()) manager.beginConnect();
-
-        const char* active_preset_id = manager.getActivePreset().id;
-        if (state == core::RadioPlaybackState::CONNECTING &&
-            (m_last_radio_state != core::RadioPlaybackState::CONNECTING ||
-             strcmp(active_preset_id, m_radio_request_preset) != 0)) {
-            // Cut the previous station immediately rather than letting it
-            // keep streaming through the whole resolve+reconnect window --
-            // its TLS session staying open while the resolve request opens
-            // its own TLS connection to the same (HTTPS) backend, and then
-            // the new stream opens a third, is what crashed real hardware
-            // from stacked TLS memory pressure (Phase 7 follow-up #2,
-            // AAC_MP4_PHASE1B_IMPLEMENTATION_PLAN.md). decode()'s new
-            // source->close() call (bsp_mp3.cpp) makes this stop actually
-            // drop the socket within a frame or two, not just flag it.
-            if (bsp_mp3_owner() == core::AudioOwner::RADIO) {
-                bsp_mp3_stop(core::AudioOwner::RADIO);
-            }
-            m_radio_request_seq = m_radio.requestResolve(active_preset_id);
-            strncpy(m_radio_request_preset, active_preset_id, sizeof(m_radio_request_preset) - 1);
-            m_radio_request_preset[sizeof(m_radio_request_preset) - 1] = '\0';
-            if (m_radio_request_seq == 0) {
-                manager.onStreamError(core::RadioError::CONNECT_FAILED);
-                m_dirty = true;
-            }
-        }
-        m_last_radio_state = state;
+        return nullptr;
     }
 
     void update_music() {
@@ -331,13 +371,10 @@ private:
             const bool joined = net::join_backend_url(
                 companion::services::backend_base_url(), track.streamUrl,
                 stream_url, sizeof(stream_url));
-            const uint8_t next_idx = m_music_source_idx ^ 1;
             if (!joined ||
-                !route_music_url(stream_url, core::AudioOwner::MUSIC, &m_music_sources[next_idx])) {
+                !route_music_url(stream_url, core::AudioOwner::MUSIC, free_source(m_music_sources))) {
                 app.onPlaybackError(core::MusicError::STREAM_FAILED);
                 m_dirty = true;
-            } else {
-                m_music_source_idx = next_idx;
             }
         }
         if (state != core::MusicState::PLAYING && m_last_music_state != state) {
@@ -444,28 +481,32 @@ private:
     companion::services::RadioTask m_radio;
     core::RadioPlaybackState m_last_radio_state{core::RadioPlaybackState::STOPPED};
     Mp3State m_last_radio_mp3_state{Mp3State::IDLE};
-    // Two instances, alternated per switch, not one reused in place: a
-    // station/track switch keeps the previous owner (RADIO/MUSIC never
-    // releases the arbiter between same-owner switches), so the decode+feed
-    // tasks may still be mid-read() on the *previous* HttpMp3Source when the
-    // UI task wants to start the next one. bsp_mp3.h documents that a Mp3Source
-    // "must remain alive until playback reaches a terminal state" -- mutating
-    // the same live object from the UI task while it does violates that and
-    // raced net::HttpStreamClient teardown against an in-flight read, causing
-    // a real-hardware reset when switching Radio stations back-to-back.
-    // Targeting the *other* slot each time means only a slot the decode task
-    // has already been told (via the previous switch's request) to stop
-    // using ever gets reset(), which by the time of the *next* switch has had
-    // an entire user-input round trip to actually finish tearing down.
-    HttpMp3Source m_radio_sources[2];
-    uint8_t m_radio_source_idx{0};
+    // Several instances, never one reused in place: a station/track switch
+    // keeps the previous owner (RADIO/MUSIC never releases the arbiter
+    // between same-owner switches), so the decode+feed tasks may still be
+    // mid-read() -- or mid-TLS-handshake for seconds -- on an earlier
+    // HttpMp3Source when the UI task starts the next one. Resetting a source
+    // they still use raced net::HttpStreamClient teardown against that read
+    // (a real-hardware reset). Two slots alternated per switch still allowed
+    // it: two quick switches during one slow HTTPS open came back to the slot
+    // being opened. Now a slot is reset only if bsp_mp3_source_busy() says no
+    // task can touch it, and three slots guarantee one such slot exists.
+    static constexpr uint8_t SOURCE_SLOTS = 3;
+    // A station switch within this long of the previous one waits for quiet.
+    static constexpr uint32_t SWITCH_DEBOUNCE_MS = 600;
+    HttpMp3Source m_radio_sources[SOURCE_SLOTS];
     uint32_t m_radio_request_seq{0};
+    uint32_t m_radio_generation{0};
+    uint32_t m_radio_play_seq{0};
+    uint32_t m_radio_trace{0xFFFFFFFFU};
     char m_radio_request_preset[32]{};
+    bool m_radio_connect_pending{false};
+    uint32_t m_radio_resolve_due_ms{0};
+    uint32_t m_radio_last_switch_ms{0};
     core::MusicState m_last_music_state{core::MusicState::IDLE_LISTENING};
     Mp3State m_last_music_mp3_state{Mp3State::IDLE};
     AacState m_last_music_aac_state{AacState::IDLE};
-    HttpMp3Source m_music_sources[2];  // see m_radio_sources comment above
-    uint8_t m_music_source_idx{0};
+    HttpMp3Source m_music_sources[SOURCE_SLOTS];  // see m_radio_sources
     uint32_t m_last_update_ms{0};
     uint32_t m_last_render_ms{0};
     bool m_started{false};
@@ -495,12 +536,15 @@ void companion_ui_handle_intent(const core::Intent& intent) { s_companion_ui.han
 bool companion_ui_exit_requested() { return s_companion_ui.exitRequested(); }
 void companion_ui_end() { s_companion_ui.end(); }
 const char* companion_ui_active_app_name() { return s_companion_ui.activeAppName(); }
+uint8_t companion_ui_radio_category() { return s_companion_ui.radioCategory(); }
 bool companion_ui_music_awaiting_query() { return s_companion_ui.musicAwaitingQuery(); }
 void companion_ui_music_set_query_draft(const char* query) {
     s_companion_ui.setMusicQueryDraft(query);
 }
 void companion_ui_music_search(const char* query) { s_companion_ui.searchMusic(query); }
 
-void companion_ui_handle_key(const char* key) {
-    s_companion_ui.handleIntent(intent_for_key(key));
+void companion_ui_handle_key(const char* key, int16_t x, int16_t y) {
+    auto intent = intent_for_key(key);
+    if (x >= 0 && y >= 0) { intent.x = x; intent.y = y; intent.hasPoint = true; }
+    s_companion_ui.handleIntent(intent);
 }

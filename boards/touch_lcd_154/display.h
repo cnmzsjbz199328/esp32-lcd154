@@ -43,3 +43,6 @@ extern BspLGFX lcd;
 
 void bsp_display_init(uint8_t rotation = 0);
 void bsp_display_calibration_pattern(void);
+/* Backlight in percent, read back from the LEDC duty (board.cpp); -1 before
+ * bsp_display_set_brightness() was first called. */
+extern "C" int bsp_display_get_brightness(void);

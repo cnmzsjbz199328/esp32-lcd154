@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ctype.h>
+#include <atomic>
 #include <string.h>
 
 #include "bsp_aac.h"
@@ -43,9 +44,11 @@ bool text_names_non_mp3_format(const char* text)
 }  // namespace
 
 // Adapts a net::HttpStreamClient to the Mp3Source interface bsp_mp3 expects.
-// The HTTP GET happens lazily on the first read() call, which the decoder
-// task makes -- never the UI thread -- so resolving+opening a radio/music
-// stream never blocks companion_ui's step().
+// The HTTP GET happens lazily on the first read() call, which bsp_mp3's
+// feeder task makes -- never the UI thread -- so resolving+opening a
+// radio/music stream never blocks companion_ui's step(). That includes the
+// TLS handshake of an HTTPS stream, which is why the feeder's stack is sized
+// for it (FEED_STACK_BYTES in bsp_mp3.cpp).
 class HttpMp3Source final : public Mp3Source {
 public:
     void reset(const char* url)
@@ -54,16 +57,24 @@ public:
         strncpy(m_url, url ? url : "", sizeof(m_url) - 1);
         m_url[sizeof(m_url) - 1] = '\0';
         m_state = State::NOT_STARTED;
+        m_failure.store(Mp3Failure::NONE, std::memory_order_release);
     }
 
     size_t read(uint8_t* dst, size_t len) override
     {
         if (m_state == State::NOT_STARTED) {
             const bool opened = m_stream.open(m_url) == net::HttpResult::OK;
+            if (!opened) {
+                const auto failure = m_stream.lastResult() == net::HttpResult::NO_NETWORK ? Mp3Failure::NO_NETWORK :
+                    m_stream.lastStatus() == 404 || m_stream.lastStatus() == 403 ? Mp3Failure::OFFLINE :
+                    m_stream.lastStatus() == -11 ? Mp3Failure::TIMEOUT : Mp3Failure::OPEN;
+                m_failure.store(failure, std::memory_order_release);
+            }
             if (opened && text_names_non_mp3_format(m_stream.contentType())) {
                 Serial.printf("[http_mp3] refusing non-MP3 stream (Content-Type: %s) %s\n",
                               m_stream.contentType(), m_url);
                 m_stream.close();
+                m_failure.store(Mp3Failure::UNSUPPORTED, std::memory_order_release);
                 m_state = State::FAILED;
                 return 0;
             }
@@ -80,6 +91,7 @@ public:
 
     bool more() override { return m_state == State::NOT_STARTED || m_state == State::OPEN; }
     bool failed() const override { return m_state == State::FAILED; }
+    Mp3Failure failure() const override { return m_failure.load(std::memory_order_acquire); }
 
     // Called by bsp_mp3.cpp's decode() the moment it's done reading this
     // source (see Mp3Source::close()'s doc comment) -- drops the connection
@@ -98,7 +110,8 @@ private:
 
     net::HttpStreamClient m_stream;
     char m_url[net::MAX_URL_LEN]{};
-    State m_state{State::NOT_STARTED};
+    std::atomic<State> m_state{State::NOT_STARTED};
+    std::atomic<Mp3Failure> m_failure{Mp3Failure::NONE};
 };
 
 // Picks MP3 vs AAC for `url` and starts playback -- synchronously, on

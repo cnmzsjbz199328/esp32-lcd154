@@ -9,6 +9,8 @@
 #include <Arduino.h>
 #include <HTTPClient.h>
 #include <WiFi.h>
+
+#include "net/http_transport.h"
 #endif
 
 namespace companion {
@@ -28,7 +30,7 @@ void RadioTask::begin()
     TaskHandle_t task = nullptr;
     const BaseType_t created = xTaskCreatePinnedToCore(
         [](void* arg) { static_cast<RadioTask*>(arg)->run_task(); },
-        "companion_radio", 8192, this, 1, &task, 0);
+        "companion_radio", TASK_STACK_BYTES, this, 1, &task, 0);
     if (created != pdPASS || !task) {
         Serial.println("[companion/radio] task creation failed");
         vSemaphoreDelete(m_mutex);
@@ -100,6 +102,9 @@ void RadioTask::run_task()
         result.request_seq = requested;
         memcpy(result.preset_id, preset_id, sizeof(result.preset_id));
         resolve_once(preset_id, result);
+        Serial.printf("[companion/radio] stack_hwm=%u/%u\n",
+                      static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)),
+                      static_cast<unsigned>(TASK_STACK_BYTES));
 
         if (!m_mutex || xSemaphoreTake(m_mutex, pdMS_TO_TICKS(20)) != pdTRUE) {
             Serial.println("[companion/radio] result publication delayed");
@@ -122,7 +127,7 @@ void RadioTask::resolve_once(const char* preset_id, RadioResolveResult& result)
     if (WiFi.status() != WL_CONNECTED) {
         Serial.printf("[companion/radio] resolve %s aborted: WiFi status=%d\n",
                       preset_id, static_cast<int>(WiFi.status()));
-        result.error = core::RadioError::CONNECT_FAILED;
+        result.error = core::RadioError::NO_NETWORK;
         return;
     }
 
@@ -132,18 +137,19 @@ void RadioTask::resolve_once(const char* preset_id, RadioResolveResult& result)
                                 backend_base_url(), preset_id);
     if (length <= 0 || static_cast<size_t>(length) >= sizeof(request_url)) return;
 
+    net::HttpTransport transport;  // declared first: outlives `http`
     HTTPClient http;
-    if (!http.begin(request_url)) {
-        result.error = core::RadioError::CONNECT_FAILED;
+    if (!transport.begin(http, request_url)) {
+        result.error = core::RadioError::SERVER_ERROR;
         return;
     }
     http.setConnectTimeout(3000);
     http.setTimeout(10000);
-    const int code = http.GET();
+    const int code = transport.get(http, "companion/radio");
     if (code != HTTP_CODE_OK) {
         Serial.printf("[companion/radio] resolve GET failed (%d)\n", code);
         http.end();
-        result.error = core::RadioError::CONNECT_FAILED;
+        result.error = code == HTTPC_ERROR_READ_TIMEOUT ? core::RadioError::TIMEOUT : core::RadioError::SERVER_ERROR;
         return;
     }
     const String payload = http.getString();
@@ -155,6 +161,7 @@ void RadioTask::resolve_once(const char* preset_id, RadioResolveResult& result)
         return;
     }
     memcpy(result.stream_url, parsed.url, sizeof(result.stream_url));
+    memcpy(result.episode_title, parsed.episode_title, sizeof(result.episode_title));
     result.error = core::RadioError::NONE;
     Serial.printf("[companion/radio] resolved %s -> %s%s\n", preset_id,
                   result.stream_url, parsed.proxied ? " (proxied)" : "");

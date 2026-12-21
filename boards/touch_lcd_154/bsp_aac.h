@@ -17,6 +17,9 @@ enum class AacState : uint8_t {
 // Lazily creates the single AAC decoder worker. Repeated calls are safe.
 bool bsp_aac_start(void);
 
+// UI task only; same cooperative idle-release contract as bsp_mp3_release_idle.
+bool bsp_aac_release_idle(void);
+
 // Plays an MP4-contained AAC stream fetched over HTTP(S). Non-blocking;
 // the owner must acquire the shared output through this API the same way
 // bsp_mp3_play_source() does -- lower-priority requests fail immediately.

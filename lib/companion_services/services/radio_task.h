@@ -20,6 +20,7 @@ struct RadioResolveResult {
     core::RadioError error{core::RadioError::RESOLVE_FAILED};
     char preset_id[32]{};
     char stream_url[net::MAX_URL_LEN]{};
+    char episode_title[96]{};
 };
 
 // Resolves radio presets away from the UI loop. Streaming is deliberately not
@@ -33,6 +34,11 @@ public:
     bool available() const { return m_started.load(std::memory_order_acquire); }
 
 private:
+    // Holds one HTTPS resolve to the Worker, handshake included. 6144 B
+    // tripped the stack canary on hardware (Phase A). Low-water mark is logged
+    // as "[companion/radio] stack_hwm=" after every resolve.
+    static constexpr uint32_t TASK_STACK_BYTES = 8192;
+
     void run_task();
     void resolve_once(const char* preset_id, RadioResolveResult& result);
 

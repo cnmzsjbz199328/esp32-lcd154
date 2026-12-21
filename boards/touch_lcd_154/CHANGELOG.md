@@ -1,5 +1,261 @@
 # [Unreleased] - 2026-08-20
 
+## Radio 破音修复：分块解码、预缓冲与整帧保护 — 2026-12-22
+
+电台持续破音、音乐没有，有两个原因。
+一是 FIP 和 BBC World Service 对 HTTP/1.1 请求回 `Transfer-Encoding: chunked`
+（分块 4096 B / 约 1400 B），而 `HttpStreamClient::read()` 读的是原始 socket，
+分块头每秒 4～5 次混进 MP3 数据。用 PC 抓 12 秒设备会收到的原始字节，ffmpeg 解码
+报错 FIP 172 条、BBC 193 条；同样的数据去掉分块后为 0。P0 日志里 BBC 的 74 bad frames
+和 `-6` 也是这个原因。
+二是饥饿：lwIP TCP 窗口固定 5760 B，从这里到这些电台 RTT 100～330 ms，链路只有实时码率的
+1.2～3 倍；原来收到第一个字节就开播，环形缓冲只有 32 KB。断流时还会把不足一帧的数据交给 Helix，
+Helix 先吃掉帧头和边信息才报 `INDATA_UNDERFLOW`，这一帧就丢了，下一帧又按缺数据的比特池解码。
+音乐走附近的 CDN/Worker，是带长度的文件，开播前先暂存 64 KB，所以没有这些问题。
+
+- P0：新增 `lib/companion_services/net/chunked_decoder.h`（纯 C++11，有 native 测试），
+  `HttpStreamClient` 收集 `Transfer-Encoding` 头，分块响应在 `read()` 里就地去掉分块头；
+  分块格式出错时断流（READ_FAILED），不把后面的字节当音频。AAC 路径共用同一客户端，同样受益。
+- P1：`bsp_mp3.cpp` 的环形缓冲由 32 KB 改为 256 KB（PSRAM）；攒够 1.5 s 才开播，
+  码率取首个帧头；播放中断流后暂停，攒够 3 s 再继续，不再来一点播一点。流没结束时，
+  输入不足一个最大帧（1441 B）不调用 `MP3Decode`，`INDATA_UNDERFLOW` 时把 Helix 吃掉的
+  帧头还回去。5 秒超时改为"等待中 5 秒没有新字节"，含义和以前一样。
+- `bsp_mp3_starves()` 改为只统计开播后断流的次数，不再把连接、预缓冲期间每 10 ms 的等待都算进去。
+  播放页 `WAITS` 改名 `GAPS`。缓冲百分比按 256 KB 计算，数值会比以前小。
+
+代码在 110dac8（P0）和 9b49476（P1）。验证：native 59/59（新增 2 个分块测试，含任意切分点）。
+本机 PATH 上排第一的 MSYS2 gcc 16.1 的 `cc1` 会静默失败，这次改用 scoop gcc 15.2 跑测试，
+属于工具链问题，和本次改动无关。在 9b49476 的独立 worktree 里 clean 构建，镜像不含工作区里
+另一条未提交的返回手势改动：RAM 103624 B，Flash 2007225 B，镜像 2007584 B，SHA256
+`eac9e20f19b0bfc4270aa13bdb3ab6444f7710e8be6a7fd7f618c8ac1742d077`，Key 扫描通过。
+核对 COM10 的 USB 303A:1001、MAC、16 MB、实际分区表和活动 app0（写前 app0 就是 P1 镜像
+a803c93f，回滚镜像保留）后，只写 0x10000～0x1FAFFF；读回一致，otadata 未变，NVS 未读写。
+启动自检 10 PASS / 4 WARN / 0 FAIL。经 BLE 每台播放 120 s，7 分钟串口里没有 panic、assert 或重启：
+
+| 台 | 传输 | 开播前缓冲 | 实际播放 | bad frames | 断流 |
+|---|---|---|---|---|---|
+| BBC World Service（24 kHz，56 kbps） | chunked | 3440 ms，27019 B | 117.7 s | 2 | 0 |
+| Radio Paradise（44.1 kHz，128 kbps） | 不分块 | 700 ms，28193 B | 119.2 s | 0 | 0 |
+| FIP（48 kHz，128 kbps） | chunked | 2451 ms，26720 B | 116.2 s | 3 | 0 |
+
+修复前：BBC 约 4 秒内累计 74 bad frames，然后 `-6` 解码失败；Radio Paradise 每次 21～29 次 starve。
+BBC/FIP 每 2 分钟仍有 2～3 个 bad frames，来源未查明（PC 上 12 秒抓包一次性解码为 0）。
+证据：`C:\Users\tj169\esp32-lcd154-images\gemini-0.24.0-radio-audio-eac9e20f\`，
+含 clean 构建、Key 扫描、设备/分区/写入/读回日志、`serial_run.log`、`ble_radio.log`、测试脚本和 SHA256SUMS。
+
+PC 回放：用真实 `decode()` 和 Helix 回放 FIP 抓包，模拟 TCP 报文段到达和 8×256 的 I2S DMA，
+与一次性解码的参考 PCM 逐帧比对（共 688 帧）：
+
+| 场景 | 新代码 | 旧代码 |
+|---|---|---|
+| 远端台 1.2×，卡顿 1.5 s + 2.5 s | 与参考逐字节一致；1 次 3.8 s 重缓冲 | 70 次断音，267 帧解错，457 帧丢失 |
+| 近端台 2.9×，突发后卡顿 3 s | 一致，无断音 | 1 次断音，6 帧解错，14 帧丢失 |
+| 1.05×，每 1.5 s 卡 300 ms | 一致；1 次 3.5 s 重缓冲 | 146 次断音，327 帧解错，571 帧丢失 |
+
+人耳试听（用户，2026-12-22，eac9e20f）：破音没有完全消失，但已降到可以接受的程度。
+真正断流时保持硬切，用户确认不需要淡入淡出，P2 不做。残留破音没有单独定位，可能与上面每 2 分钟
+2～3 个 bad frames 有关，但没有证据。
+也没测：播客台、Music/AAC 回归、电台后进 Gemini（256 KB PSRAM 缓冲能否被
+`bsp_mp3_release_idle()` 释放）、触摸与实体按键、画面。设备停在 Home。
+
+## Radio P1 分类浏览与播放页 — 2026-12-22
+
+用户确认概念图后明确要求启动 P1，覆盖此前 P0 阶段门槛；BBC 播放故障继续记为未解决。
+Radio 进入 NEWS / PODCAST / MUSIC 分类列表，点行直接播放；浏览高亮与播放中的台分开。
+底部播放条进入播放页，返回先回列表、再回主页。BOOT 可逐项跨类别，KEY 确认/长按返回；
+触摸在抬起后分类并经 dispatch_key，无坐标 TAP 仍为确认，单键板保留 2 秒自动确认。
+
+播放页显示按文字宽度截断的台名、实际 MP3 参数、编码缓冲水位、ASCII episodeTitle、
+真实状态/错误与 RetryPolicy 倒计时。WAITS 是饥饿等待次数。首个 PCM 前保持 CONNECTING，
+连接代际及解码序号防止旧流/旧 resolve 污染当前台；音频所有权释放后仍能接到终止错误。
+BLE 只加 rc，未修改 Worker、频谱或音量上限。
+
+验证：native 57/57；Gemini core 333897 / link 2539 / backlight；clean build RAM 103528 B、
+Flash 2005881 B；Key 扫描通过。镜像 2006240 B，SHA256
+`a803c93f84240a86deb762676073226c60f35c1e5e61f5a830240b49e203e70a`。
+重新核对 COM10 USB/MAC、分区和活动 app0 后只写 0x10000，回读一致、otadata 未变；
+NVS 未读写。启动自检 10 PASS / 4 WARN / 0 FAIL。
+
+BLE 分类/选台/暂停/恢复/两级返回通过，Radio Paradise 输出 44100 Hz、双声道、128 kbps；
+Radio state.get 响应 196–199 B。20 次 MUSIC 类内切台无 assert/panic/重启，
+不代表 P0 http↔https 或 6 台各 30 秒验收通过。BBC 播客负例进入 TIMEOUT 并按退避重试，
+未伪报 PLAYING。RadioTask 最低剩余栈 992/8192 B、feeder 2544/8192 B。
+BOOT/KEY 同义输入经 BLE 复现；实体按钮、触摸仍未人工测试，画面未经人工确认。
+代码在 feat/radio-p1-ui，保留继承的 P0 未提交改动，无新增提交或推送。
+证据：`C:\Users\tj169\esp32-lcd154-images\gemini-0.24.0-radio-p1-a803c93f\`
+内构建/主机测试、启动/运行串口、BLE 和写入回读日志。
+
+## Radio P0 接手验收（未通过，未提交）— 2026-12-22
+
+接手原 agent 的 HTTPS 根证书校验、共享证书索引只安装一次、网络源槽位生命周期保护
+和 600 ms 切台防抖改动。clean build 成功（RAM 103232 B，Flash 2001077 B）；
+native 53/53、Gemini core 333897 / link 2541 / backlight、Key 扫描通过。
+镜像 SHA256 `6ad9c7d150a281106b4a08ca4f1339568afcecdad86244f4b82a6e8510a2220a`
+（2001440 B）核对 USB/MAC、16 MB、实际分区和活动 app0 后，只写 COM10 的 0x10000；
+应用回读一致、otadata 未变，未读取或擦除 NVS。
+
+串口验收未通过：BBC World Service 在连续播放满 30 秒前出现 sustained decode failure (-6)，
+结束时 96192 PCM frames、74 bad frames、129 starves；BBC Global News 播客仍然
+0 PCM、5 秒饥饿后 decode error。RadioTask 最低剩余栈 1224/8192 B，feeder
+2536/8192 B。采集窗口无 assert/重启，但未做 20 次切台，不能认定竞态修复已通过真机验收。
+按任务书的失败停止要求暂停，P1 未开始；其余 4 台和不受信任根证书拒绝测试未做，
+画面未经人工确认。未确定 BBC 解码失败根因，也未做回滚对照。
+证据：`C:\Users\tj169\esp32-lcd154-images\gemini-0.24.0-radio-p0-6ad9c7d1\`
+内 `serial_p0.log`、写入/回读日志、`VERIFICATION.txt` 与 `SHA256SUMS`。
+回滚镜像 `gemini-0.24.0-volume-cap-d53d7ebb` 保留；设备暂留 P0 镜像，已退出 Radio。
+
+## Gemini Agent replaces XiaoZhi (board version 0.24.0) — 2026-12-21
+
+用户首轮反馈：歌曲播放成功；播放后重进 Gemini 报内存不足，语音调暗屏幕提示不支持。
+修复开机背光仅走 GPIO、亮度读回未初始化的问题；进入 Gemini 前安全回收空闲 MP3/AAC
+解码器和任务栈，后续播放时按需重建；companion 后台服务改为按实际请求启动。
+TLS 内存门槛及凭据/连接规则保持原值。修复版 clean 构建通过（RAM 102,776 B、Flash
+1,993,269 B），镜像 f2938938…（1,993,632 B）Key 扫描与正常镜像检查 PASS。
+2026-12-21 19:22～19:25 已将修复版仅写入 COM10/app0，写前设备/实际分区核对通过，
+回读 1,993,632 B 与镜像一致，otadata 未变，自检 10 PASS / 4 WARN / 0 FAIL；未导出 NVS。
+修复后的功能回归未测，等待用户手动反馈，详见移植计划 §13.10～§13.11。
+
+后续串口确认一次 Music→Gemini 回到 Ready（一次握手）；亮度工具仍返回
+`driver_error/readback_mismatch`。按本机 SDK 的 PWM 下一周期生效约定，补充写后
+真实占空比同步（上限 1 ms），保留失败检测，增加数字诊断。
+直接编译生产板级驱动的延迟生效/满亮度/失败回归通过，去掉等待的负对照失败。
+背光同步版 28cefd55… clean 构建成功（RAM 102,776 B、Flash 1,993,381 B），
+Key/正常镜像检查 PASS；已核对设备后只写 COM10/app0，1,993,744 B 回读一致，
+otadata 未变，自检 10 PASS / 4 WARN / 0 FAIL。实际调暗仍未测，待用户确认（§13.12～§13.13）。
+用户随后补充确认：播放歌曲后退出 Music、重新打开 Gemini 没有问题；该路径验收通过，
+与此前一次重进 Ready 的串口证据一致。新版实际调暗仍待反馈。
+
+28cefd55 之后：工具调用前后仍有模型音频在途时，UI 切到 `kHoldAudio`，原 `onAudio()`
+在网络线程上等待，排队的 ToolResponse 发不出去而卡住。LiveLink 现以未答复的工具 id 为屏障，
+丢弃结果发出前的音频/字幕，结果发出或服务端取消后解除。主机测试 core 333,530、
+link 2,519（含新增 tool audio barrier）、backlight 与 native 52/52 通过；设备构建成功
+（RAM 102,776 B、Flash 1,993,761 B）。未烧录，真机未测。
+
+补充：屏障此前只在结果发出或服务端取消时解除。不会被答复的调用（回合外到达、取消后重发、
+回合结束时仍在运行的 WiFi 扫描）会让该会话之后的音频一直被丢。现由 Conversation 在放弃调用时
+通过 `releaseTool()` 解除（回合结束时全部解除；同 id 作业仍在运行则保留）；被放弃的调用不再打断
+正在播放的回复，回合外的调用也不会留到下一回合执行。主机测试 core 333,575、link 2,530、
+backlight 与 native 52/52 通过，去掉解除的负对照超时失败；设备构建成功（Flash 1,994,109 B）。
+未烧录，真机未测。
+
+先给选项再执行：推荐类请求（如“最近流行的英文歌，放一首”）由模型调用新工具
+`offer_choices`（`|` 分隔 2～4 项，Music 歌名或应用名），屏幕列出选项；用户可触摸点选、
+BOOT/KEY 或 BLE up/down/enter 选择，也可说“第几个”由模型调用 `choose`；返回键收起。
+给出列表的同一回合内 `choose`/`open_app` 被拒绝，列表保留到下一个用户回合结束。明确的请求仍直接
+`open_app`。setup 追加 `googleSearch` 工具获取时效信息（`-DGEMINI_GOOGLE_SEARCH=0` 可去掉），
+setup 由 3,702 B/2 片增至 5,424 B/3 片。主机测试 core 333,895、link 2,544、backlight、
+native 52/52 通过；clean 构建 RAM 102,776 B、Flash 1,999,081 B；镜像 8de8ecc7…（1,999,440 B）
+Key/正常镜像检查 PASS。2026-12-21 20:38～20:40 核对设备与分区后只写 COM10/app0（含上面两项
+屏障修复），回读一致，otadata 未变，自检 10 PASS / 4 WARN / 0 FAIL。Google Search 是否被服务端接受、
+模型是否按规则给选项、屏幕选择与选后打开 Music 均真机未测（移植计划 §13.14）。
+
+Google Search 默认关闭：8de8ecc7 每次进入都在 WebSocket 连上、发出 setup 后被服务端关闭，
+归为“服务限额”（固定 4 Live 不换模型，限额按设计不换 Key，只握手一次）。同一代码仅去掉
+`googleSearch` 声明、提示词改为“不能联网查询，按所知推荐并说明可能不是最新”，
+同一 Key/模型即一次握手到 Ready 并完成一个回合，判定为 Google Search 所致
+（服务端原文未记录）。需要时可用 `-DGEMINI_GOOGLE_SEARCH=1` 为允许搜索的项目构建。
+主机测试 core 333,897、link、backlight 通过；clean 构建 Flash 1,999,065 B；镜像 cafcbc5c…
+（1,999,424 B）检查与 Key 扫描 PASS；已只写 COM10/app0，回读一致，otadata 未变，
+自检 10 PASS / 4 WARN / 0 FAIL。先给选项的流程仍未在真机上观察到（§13.15）。
+
+Radio 选台后重启：不是内存泄漏，是 `mp3_feed` 任务栈溢出。flash 中的 core dump
+（来自当时的 cafcbc5c，ELF 哈希一致）显示双重异常，崩溃任务为 mp3_feed，4,080 B 栈
+全部用尽；栈上调用链为 HttpMp3Source::read → HttpStreamClient::open → HTTPClient::GET →
+WiFiClientSecure::connect → mbedtls_ssl_handshake → ECDSA P-384 服务端密钥交换验签。
+HttpMp3Source 在第一次 read() 时才建立连接，db6b8e0 把读取移到 4 KB 的 feeder 任务后，
+HTTPS 电台的 TLS 握手也随之在 4 KB 栈上进行，只有用 ECDSA 证书的电台会溢出。
+mp3_feed 栈改为 8 KB（与做同类 HTTPS 请求的 companion_radio 相同，MP3 工作任务在打开
+Gemini 前仍会释放），`[mp3] end` 行增加 feeder 栈低水位 `feed_hwm`。AAC 在 16 KB 的
+解码任务上建连，不受影响。native 52/52、clean 构建（Flash 1,999,105 B）、镜像检查与
+Key 扫描通过；镜像 bab94222…（1,999,472 B）已只写 COM10/app0，回读一致，otadata 未变，
+自检 10 PASS / 4 WARN / 0 FAIL。真机上 HTTPS 电台握手后 `feed_hwm=3124/8192`，
+即实际用了约 5 KB，证实 4 KB 不够，栈溢出已消除。
+
+但随后换台仍重启，是另一个问题：`assert failed: xQueueGenericSend`，tcpip_thread 在为
+mp3_feed 新建连接时发现该任务的 lwIP 信号量已被改写（第二份 core dump，ELF 哈希一致）。
+同一时刻 mp3_feed 在用普通 `WiFiClient` 连接一个 HTTPS 地址。原因在 Arduino-ESP32
+2.0.17 的 HTTPClient：连接已断开时 `end()` 不会丢弃旧 `WiFiClient`；
+`HttpStreamClient::close()` 对已结束或失败的流又根本不调用 `end()`。于是同一个 Radio 槽位
+从 http 电台换到 https 电台时，`TLSTraits::verify()` 把旧的普通 `WiFiClient` 强转为
+`WiFiClientSecure` 并 `setInsecure()`，越界写坏相邻堆内存。HttpStreamClient 现在每次
+`open()` 新建 HTTPClient，失败、结束或关闭时由当前使用它的任务释放，不再跨流复用。
+companion 其他服务每次请求都用局部 HTTPClient，不受影响。clean 构建 Flash 1,999,017 B、
+native 52/52、镜像检查与 Key 扫描通过；镜像 2538119e…（1,999,376 B）已只写 COM10/app0，
+回读一致，otadata 未变，自检 10 PASS / 4 WARN / 0 FAIL。随后 10 分钟串口中用户换台 17 次
+（含 http↔https 与连续快速换台）无 assert/重启，feed_hwm 最低 3116/8192，之后 Gemini 一次握手
+Ready。`bbc_global_podcast` 经代理 5 秒内仍无音频（decode error），是电台侧问题，未处理。
+
+播放破音：音量超过 75 后，DAC 会对信号加数字增益。ES8311 的 REGISTER 0X32 每步 0.5 dB，
+0xBF 为 0 dB，0xFF 为 +32 dB（手册 rev 10.0 第 25 页）。原驱动
+`es8311_voice_volume_set()` 把 0..100 线性铺满 0x00..0xFF，所以 80 ≈ +6 dB，90 ≈ +19 dB，
+100 = +32 dB。Gemini 音量工具也允许设到 100。电台和音乐节目本身接近满幅，增益一加就在
+DAC 内削顶，听起来就是刺耳的破音。现改由 `es8311_volume.h` 换算并直接写寄存器：
+100% = 0 dB，任何设置都不会超过 0 dB；1..100% 在 -40..0 dB 之间按 dB 线性分布，0% 为
+寄存器最低档。读回时返回最后设置的百分比，Gemini 写后读回仍然一致。**同一个数值会比以前
+小**：默认 75 现在是 -10 dB，以前的 75 相当于现在的 100。
+已验证：native 53/53（新增“不超过 0 dB / 单调 / 可读回”测试）；Gemini host 测试有一次
+`test_link` 超时，之后连跑 3 次都通过；clean 构建 RAM 102,024 B、Flash 1,999,229 B；镜像
+d53d7ebb…（1,999,600 B）Key 扫描通过，只写入 COM10/app0，回读一致，otadata 未变；
+自检 10 PASS / 4 WARN / 0 FAIL，串口显示 `volume 75% -> DAC 0xAB (-10.0 dB)`。
+写入后的第一次开机，首次音频初始化遇到 ES8311 无应答，自检中重新初始化成功；之后 3 次重启
+均未复现。
+未验证：破音是否消失，需要人耳在 100% 播放电台确认。如果 0 dB 仍然破音，就是功放或喇叭
+本身过载，应把 `kRegZeroDb` 的上限再往下调。
+
+The Home entry at index 6 is now Gemini Agent: Gemini Live voice and text
+chat with subtitles, brightness/volume/status/orientation/records/app/WiFi-scan
+tools, three API key slots with project-grouped cooldowns, at most two
+connection attempts per user request and no retry or replay once a session is
+ready (docs/GEMINI_AGENT_PORT_PLAN.md). The core is ported from
+cardputer-adv feat/gemini-agent@4cbdf7c into `lib/gemini_core` (plain C++17,
+host-tested); the WebSocket layer is new because ESP-IDF 4.4's transport and
+the Arduino WebSockets library cannot carry Live's large frames or report
+upgrade failures.
+
+- TLS: esp_tls with an embedded Mozilla root bundle (Arduino 2.0.17 ships
+  none), host-name check and certificate dates checked against the clock.
+- Audio: the shared full-duplex I2S port at 16 kHz, 24→16 kHz resampling,
+  half duplex, VOICE_TTS through the one audio arbiter.
+- Input: touch (hold to talk, on-screen ASCII keyboard), BOOT/KEY and BLE
+  `input.key`/`input.text` (`gemini.chat`) reach the same actions.
+- Keys: NVS namespace `ecp_gemini` only, written with
+  `tools/gemini/provision_key.py` while the settings page is open; `xz_cfg`
+  and every other setting are left untouched.
+- XiaoZhi's `xiaozhi_*.cpp` are excluded from the build; the firmware builds
+  with `-std=gnu++17`.
+- Music search by voice: `open_app` takes an optional `query` for Music
+  (whole UTF-8 characters, at most 31 bytes, control characters and extra
+  spaces removed). After Gemini closes, Music opens and searches it as if it
+  had been typed there; its own 10 s selection window then plays the top hit.
+- `provision_key.py` first sends an all-zero `GCHK` probe and sends no key or
+  model unless the settings page answers it, so a key line can no longer wait
+  in the board's USB buffer and be stored later.
+
+### Verification
+
+- Host tests (`make -C tests/gemini test`): core 333,530 and link 2,503
+  checks passed; `tests/gemini/test_provision_key.py` 14 checks passed.
+- `pio test -e native`: 52/52 passed (before the Music search change, which
+  does not touch `env:native`).
+- `pio run -e touch_lcd_154`: PASS; 102,760 B RAM, 1,992,205 B flash.
+- Image, repository and log scan for the three local keys: none found.
+- First image (sha256 3bab663a…) written to app0 of COM10 only, with esptool
+  hash verification; app0 read back identical, otadata and all 71 NVS entries
+  unchanged; boot self-test 10 PASS / 4 WARN / 0 FAIL. The three keys were
+  then stored over USB and each reported MATCH by `GCHK`.
+- Not yet run on hardware: Gemini sessions, the tools, Music search and
+  everything else in the plan's §13.4.
+- 2026-12-21 继续移植复核：core 333,530、link 2,506（计数随线程时序略变）、
+  配置脚本 14 项、native 52/52 通过；设备环境增量构建成功，RAM/Flash 与上次一致。
+  Music 镜像哈希仍为 cdd41e19…，三 Key 扫描 PASS；本轮烧录和真机验收未测。
+  三 Key 写入后不再导出 NVS；后续升级以设置页 GCHK 核对三槽，其他命名空间比对未测。
+- 2026-12-21 19:07～19:09，用户本次同意后将 Music 镜像 cdd41e19…
+  仅写入 COM10 的 app0 `0x10000`；写前 MAC、16 MB flash、实际分区与活动 app0 核对通过。
+  esptool 校验成功，1,992,576 B 回读与镜像逐字节一致，otadata 8,192 B 未变；
+  启动串口捕获自检 10 PASS / 4 WARN / 0 FAIL 和 launcher active。
+  未导出 NVS；用户确认设置页就绪后执行一次 `--verify`，升级后三槽 GCHK 均 MATCH。
+  Live 会话及 Music 搜歌等功能验收未测（计划 §13.9）。
+
 ## Radio / Music playback plan — Phase A
 
 Added the asynchronous Radio resolve path under `companion_services` and wired

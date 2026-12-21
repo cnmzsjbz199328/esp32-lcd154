@@ -42,6 +42,21 @@ void        bsp_audio_set_volume(uint8_t volume);
  *  @param brightness 0–100 percentage. E-paper boards ignore this. */
 void        bsp_display_set_brightness(uint8_t brightness);
 
+/** @brief Root certificates every TLS client on the board verifies servers
+ *  against (ESP x509 bundle format, the Mozilla list in boards/<board>/certs).
+ *
+ *  Before returning, the board installs the bundle once as the trust store of
+ *  WiFiClientSecure's bundle check (arduino_esp_crt_bundle_*); later calls only
+ *  return the pointer. That index is a single global that each
+ *  arduino_esp_crt_bundle_set() / WiFiClientSecure::setCACertBundle() call
+ *  frees and rebuilds while another task's handshake may be reading it, so
+ *  nothing but this function may install, replace or detach it.
+ *
+ *  @return The bundle, or NULL if the board has none. A caller that gets NULL
+ *          must fail its request: never fall back to setInsecure() or to a
+ *          connection without a CA. */
+const uint8_t* bsp_tls_ca_bundle(void);
+
 /** @brief Check if a button is currently pressed.
  *  @param b Button identifier (BSP_BTN_BOOT, BSP_BTN_A, etc.)
  *  @return true if pressed, false if released or button doesn't exist. */

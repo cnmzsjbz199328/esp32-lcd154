@@ -3,287 +3,326 @@
 #include <cstring>
 
 namespace apps {
-
 namespace {
+constexpr float MARGIN = 8.0f;
+constexpr float LIST_TOP = 32.0f;
+constexpr float PLAYER_TOP = 206.0f;
+}
 
-// Layout in the shared 240x240 design space. Only the margins and gaps are
-// constants â€” every row's HEIGHT comes from Viewport::charH(), because glyphs
-// do not scale with the panel and a hardcoded row pitch is what produced the
-// overlapping text on the 128x128 board.
-constexpr float MARGIN   = 8.0f;
-constexpr float RIGHT    = 240.0f - MARGIN;
-constexpr float TOP      = 6.0f;
-constexpr float GAP_S    = 3.0f;
-constexpr float GAP_M    = 6.0f;
-constexpr float MARKER_W = 3.0f;
+const char* RadioApp::categoryName(uint8_t category)
+{
+    static const char* names[] = {"NEWS", "PODCAST", "MUSIC"};
+    return names[category % 3];
+}
 
-} // namespace
+uint8_t RadioApp::firstInCategory(uint8_t category)
+{
+    for (uint8_t i = 0; i < core::RADIO_PRESET_COUNT; ++i) {
+        if (static_cast<uint8_t>(core::RADIO_PRESETS[i].category) == category) return i;
+    }
+    return 0;
+}
 
-RadioApp::RadioApp() = default;
-
-// One colour vocabulary for playback state, shared by the status row, the list
-// markers and (via LedPalette) the ring, so they cannot drift apart.
-uint16_t RadioApp::statusColorFor(core::RadioPlaybackState state) {
+uint16_t RadioApp::statusColorFor(core::RadioPlaybackState state)
+{
     switch (state) {
-        case core::RadioPlaybackState::PLAYING:     return core::Color565::CYBER_GREEN;
-        case core::RadioPlaybackState::CONNECTING:  return core::Color565::CYBER_BLUE;
-        case core::RadioPlaybackState::PAUSED:      return core::Color565::CYBER_ORANGE;
+        case core::RadioPlaybackState::PLAYING: return core::Color565::CYBER_GREEN;
+        case core::RadioPlaybackState::CONNECTING: return core::Color565::CYBER_BLUE;
+        case core::RadioPlaybackState::PAUSED: return core::Color565::CYBER_ORANGE;
         case core::RadioPlaybackState::ERROR_STATE: return core::Color565::CYBER_RED;
-        case core::RadioPlaybackState::STOPPED:
-        default:                                    return core::Color565::TEXT_MUTED;
+        default: return core::Color565::TEXT_MUTED;
     }
 }
 
-const char* RadioApp::screenStatusText() const {
-    // Browsing outranks playback state: the name above has already changed to
-    // the highlighted station, so saying "ON AIR" here would attach the old
-    // stream's state to the new station's name.
-    if (m_browseLeft > 0.0f) return "SELECTING";
-
+const char* RadioApp::statusText() const
+{
     switch (m_radioMgr.getPlaybackState()) {
-        case core::RadioPlaybackState::CONNECTING:  return "CONNECTING";
-        case core::RadioPlaybackState::PAUSED:      return "PAUSED";
+        case core::RadioPlaybackState::PLAYING: return "PLAYING";
+        case core::RadioPlaybackState::CONNECTING: return "CONNECTING";
+        case core::RadioPlaybackState::PAUSED: return "PAUSED";
         case core::RadioPlaybackState::ERROR_STATE: return core::radioErrorText(m_radioMgr.getLastError());
-        case core::RadioPlaybackState::STOPPED:     return "STOPPED";
-        case core::RadioPlaybackState::PLAYING:
-        default:
-            // Nothing. The ring is green and dancing; spending a row to repeat
-            // that in words is the row the station list needs.
-            return nullptr;
+        default: return "STOPPED";
     }
 }
 
-void RadioApp::onEnter() {
-    m_animUptime = 0.0f;
-    m_browseLeft = 0.0f;
-    m_radioMgr.setView(core::RadioView::NOW_PLAYING);
-    // Entering the app is what starts the stream; nothing is connected before this.
-    m_radioMgr.beginConnect();
+void RadioApp::onEnter()
+{
+    m_browseLeft = 0;
+    m_audio = RadioAudioInfo{};
+    m_episodeTitle[0] = 0;
+    m_cursor = m_radioMgr.getActiveIndex();
+    m_category = static_cast<uint8_t>(m_radioMgr.getActivePreset().category);
+    m_hasSelection = m_autoCommit;
+    m_radioMgr.stop();
+    m_radioMgr.setView(m_autoCommit ? core::RadioView::NOW_PLAYING : core::RadioView::STATION_LIST);
+    if (m_autoCommit) m_radioMgr.beginConnect();
 }
 
-void RadioApp::onUpdate(float deltaTime) {
-    m_animUptime += deltaTime;
-    m_radioMgr.update(deltaTime);
-
-    // Commit a browsed selection once the user stops pressing.
-    if (m_browseLeft > 0.0f) {
-        m_browseLeft -= deltaTime;
-        if (m_browseLeft <= 0.0f) {
-            m_browseLeft = 0.0f;
-            commitBrowse();
-        }
-    }
-
-    updateRing(deltaTime);
-}
-
-void RadioApp::onExit() {
-    // Leaving the app tears the stream down rather than leaving it buffering in
-    // the background against a station nobody is looking at.
-    m_browseLeft = 0.0f;
+void RadioApp::onExit()
+{
+    m_browseLeft = 0;
     m_radioMgr.stop();
     m_ring.off();
 }
 
-void RadioApp::onIntent(const core::Intent& intent) {
-    switch (intent.type) {
-        // The LCD-0.85's only in-app key arrives as SWIPE_DOWN. The other
-        // directions exist for the keyboard targets and mean the same thing.
-        case core::IntentType::SWIPE_DOWN:
-        case core::IntentType::SWIPE_LEFT:
-            stepBrowse(1);
-            break;
-        case core::IntentType::SWIPE_RIGHT:
-        case core::IntentType::SWIPE_UP:
-            stepBrowse(-1);
-            break;
+void RadioApp::onUpdate(float deltaTime)
+{
+    m_radioMgr.update(deltaTime);
+    if (m_autoCommit && m_browseLeft > 0) {
+        m_browseLeft -= deltaTime;
+        if (m_browseLeft <= 0) commitBrowse();
+    }
+    updateRing(deltaTime);
+}
 
+bool RadioApp::onBack()
+{
+    if (browsing()) return false;
+    m_radioMgr.setView(core::RadioView::STATION_LIST);
+    m_cursor = m_radioMgr.getActiveIndex();
+    m_category = static_cast<uint8_t>(m_radioMgr.getActivePreset().category);
+    m_browseLeft = 0;
+    return true;
+}
+
+void RadioApp::changeCategory(int delta)
+{
+    m_category = static_cast<uint8_t>((m_category + delta + 3) % 3);
+    m_cursor = firstInCategory(m_category);
+    m_browseLeft = 0;
+}
+
+void RadioApp::stepBrowse(int delta)
+{
+    // Physical BOOT can reach every category using only down + confirm.
+    m_cursor = static_cast<uint8_t>((m_cursor + delta + core::RADIO_PRESET_COUNT) % core::RADIO_PRESET_COUNT);
+    m_category = static_cast<uint8_t>(core::RADIO_PRESETS[m_cursor].category);
+    if (m_autoCommit) m_browseLeft = BROWSE_COMMIT_S;
+}
+
+void RadioApp::stepPlaying(int delta)
+{
+    const uint8_t category = static_cast<uint8_t>(m_radioMgr.getActivePreset().category);
+    uint8_t next = m_radioMgr.getActiveIndex();
+    do {
+        next = static_cast<uint8_t>((next + delta + core::RADIO_PRESET_COUNT) % core::RADIO_PRESET_COUNT);
+    } while (static_cast<uint8_t>(core::RADIO_PRESETS[next].category) != category);
+    m_cursor = next;
+    m_category = category;
+    if (next != m_radioMgr.getActiveIndex()) commitBrowse();
+}
+
+void RadioApp::commitBrowse()
+{
+    m_browseLeft = 0;
+    m_audio = RadioAudioInfo{};
+    m_episodeTitle[0] = 0;
+    m_hasSelection = true;
+    m_radioMgr.selectPreset(m_cursor);
+}
+
+void RadioApp::contextAction()
+{
+    if (browsing()) {
+        if (!m_hasSelection || m_cursor != m_radioMgr.getActiveIndex()) commitBrowse();
+        else {
+            m_browseLeft = 0;
+            m_radioMgr.setView(core::RadioView::NOW_PLAYING);
+        }
+    } else m_radioMgr.togglePlayPause();
+}
+
+void RadioApp::onIntent(const core::Intent& intent)
+{
+    switch (intent.type) {
+        case core::IntentType::APP_NEXT:
+        case core::IntentType::SWIPE_LEFT:
+            if (browsing()) changeCategory(1); else stepPlaying(1);
+            break;
+        case core::IntentType::APP_PREV:
+        case core::IntentType::SWIPE_RIGHT:
+            if (browsing()) changeCategory(-1); else stepPlaying(-1);
+            break;
+        case core::IntentType::SWIPE_DOWN:
+        case core::IntentType::SWIPE_UP: {
+            const int delta = intent.type == core::IntentType::SWIPE_DOWN ? 1 : -1;
+            if (!browsing() && m_autoCommit) onBack();
+            if (browsing()) stepBrowse(delta); else stepPlaying(delta);
+            break;
+        }
         case core::IntentType::TAP:
         case core::IntentType::BUTTON_CLICK:
-            // No coordinates are ever supplied (no target wires a touch panel),
-            // so this is unambiguously the confirm key rather than a position.
-            contextAction();
-            break;
-        default:
-            break;
-    }
-}
-
-// Move the highlight without touching the stream, and restart the commit timer.
-void RadioApp::stepBrowse(int8_t delta) {
-    // STATION_LIST is what makes stepPreset() move the selection only; in
-    // NOW_PLAYING it would reopen the stream on every single press.
-    m_radioMgr.setView(core::RadioView::STATION_LIST);
-    m_radioMgr.stepPreset(delta);
-    m_browseLeft = BROWSE_COMMIT_S;
-
-    // A one-shot pip on the LED for the station now highlighted, so the ring
-    // answers "which one am I on" without the panel needing a badge for it.
-    m_ring.flash(static_cast<uint8_t>(m_radioMgr.getActiveIndex() % core::LED_RING_COUNT),
-                 core::LedPalette::WHITE, 0.35f);
-}
-
-void RadioApp::commitBrowse() {
-    // selectPreset() returns the view to NOW_PLAYING and starts connecting.
-    m_radioMgr.selectPreset(m_radioMgr.getActiveIndex());
-}
-
-// Confirm key, on the boards that have one.
-void RadioApp::contextAction() {
-    if (m_browseLeft > 0.0f) {
-        // Don't make the user wait out the timer they can see running.
-        m_browseLeft = 0.0f;
-        commitBrowse();
-        return;
-    }
-    m_radioMgr.togglePlayPause();
-}
-
-// --- LED ring -------------------------------------------------------------
-
-void RadioApp::updateRing(float deltaTime) {
-    if (m_browseLeft > 0.0f) {
-        // Amber chase = "I heard you, I'm about to switch". Speed is tied to the
-        // remaining time, so the ring visibly winds down to the commit.
-        m_ring.setPattern(core::LedPattern::CHASE, core::LedPalette::AMBER, 2.0f);
-    } else {
-        switch (m_radioMgr.getPlaybackState()) {
-            case core::RadioPlaybackState::CONNECTING:
-                m_ring.setPattern(core::LedPattern::CHASE, core::LedPalette::BLUE, 1.5f);
-                break;
-            case core::RadioPlaybackState::PLAYING:
-                m_ring.setPattern(core::LedPattern::METER, core::LedPalette::GREEN);
-                for (uint8_t i = 0; i < core::LED_RING_COUNT && i < core::SPECTRUM_BANDS; ++i) {
-                    m_ring.setBand(i, m_radioMgr.getSpectrumBand(i));
+            if (!intent.hasPoint) { contextAction(); break; }
+            if (intent.x < 0 || intent.x >= 240 || intent.y < 0 || intent.y >= 240) break;
+            if (!browsing()) {
+                if (intent.y < 28 && intent.x < 48) onBack();
+                else contextAction();
+            } else if (intent.y < 28) {
+                float start = MARGIN;
+                for (uint8_t cat = 0; cat < 3; ++cat) {
+                    if (intent.x >= start && intent.x < m_tabEnds[cat]) {
+                        m_category = cat;
+                        m_cursor = firstInCategory(cat);
+                        m_browseLeft = 0;
+                        break;
+                    }
+                    start = m_tabEnds[cat];
                 }
-                break;
-            case core::RadioPlaybackState::PAUSED:
-                m_ring.setPattern(core::LedPattern::SOLID, core::LedPalette::AMBER.scaled(0.35f));
-                break;
-            case core::RadioPlaybackState::ERROR_STATE:
-                m_ring.setPattern(core::LedPattern::BLINK, core::LedPalette::RED, 1.5f);
-                break;
-            case core::RadioPlaybackState::STOPPED:
-            default:
-                m_ring.off();
-                break;
+            } else if (intent.y >= PLAYER_TOP) {
+                if (m_hasSelection) m_radioMgr.setView(core::RadioView::NOW_PLAYING);
+            } else if (intent.y >= LIST_TOP) {
+                const int hit = static_cast<int>((intent.y - LIST_TOP) / m_rowPitch);
+                int row = 0;
+                for (uint8_t i = 0; i < core::RADIO_PRESET_COUNT; ++i) {
+                    if (static_cast<uint8_t>(core::RADIO_PRESETS[i].category) != m_category) continue;
+                    if (row++ == hit + m_firstRow) { m_cursor = i; contextAction(); break; }
+                }
+            }
+            break;
+        default: break;
+    }
+}
+
+void RadioApp::setEpisodeTitle(const char* title)
+{
+    size_t n = 0;
+    if (title) for (; title[n] && n + 1 < sizeof(m_episodeTitle); ++n) {
+        const unsigned char c = static_cast<unsigned char>(title[n]);
+        m_episodeTitle[n] = c >= 32 && c <= 126 ? static_cast<char>(c) : ' ';
+    }
+    m_episodeTitle[n] = 0;
+}
+
+void RadioApp::textFit(render::GfxCanvas& canvas, float x, float y, float width,
+                       const char* text, uint16_t color, uint8_t size)
+{
+    char out[96];
+    std::snprintf(out, sizeof(out), "%s", text ? text : "");
+    const auto& vp = canvas.vp();
+    const int room = vp.px(width);
+    size_t n = std::strlen(out);
+    if (canvas.textWidth(out, size) > room) {
+        while (n > 0 && canvas.textWidth(out, size) + canvas.textWidth("...", size) > room) out[--n] = 0;
+        if (canvas.textWidth("...", size) <= room) std::strcat(out, "...");
+    }
+    canvas.drawText(vp.x(x), vp.y(y), out, color, size);
+}
+
+void RadioApp::onRender(render::GfxCanvas& canvas)
+{
+    canvas.fillScreen(core::Color565::DARK_BG);
+    if (browsing()) renderBrowse(canvas); else renderPlaying(canvas);
+}
+
+void RadioApp::renderBrowse(render::GfxCanvas& canvas)
+{
+    const auto& vp = canvas.vp();
+    float x = MARGIN;
+    for (uint8_t cat = 0; cat < 3; ++cat) {
+        const float width = vp.textWidthDesign(static_cast<int>(std::strlen(categoryName(cat))), 1) + 12;
+        m_tabEnds[cat] = x + width;
+        canvas.text(x + 4, 10, categoryName(cat), cat == m_category ? core::Color565::CYBER_BLUE : core::Color565::TEXT_MUTED);
+        if (cat == m_category) canvas.fillRect(vp.x(x), vp.y(25), vp.px(width - 4), vp.px(2), core::Color565::CYBER_BLUE);
+        x += width;
+    }
+    // Space after MUSIC is reserved for later categories; it has no hit target.
+    canvas.drawLine(vp.x(MARGIN), vp.y(28), vp.x(232), vp.y(28), core::Color565::CARD_BORDER);
+    m_rowPitch = vp.charH() + 20;
+    uint8_t count = 0, selected = 0;
+    for (uint8_t i = 0; i < core::RADIO_PRESET_COUNT; ++i) {
+        if (static_cast<uint8_t>(core::RADIO_PRESETS[i].category) == m_category) {
+            if (i == m_cursor) selected = count;
+            ++count;
         }
+    }
+    const int rows = static_cast<int>((PLAYER_TOP - LIST_TOP) / m_rowPitch);
+    m_firstRow = selected >= rows ? static_cast<uint8_t>(selected - rows + 1) : 0;
+    int row = 0;
+    for (uint8_t i = 0; i < core::RADIO_PRESET_COUNT; ++i) {
+        const auto& preset = core::RADIO_PRESETS[i];
+        if (static_cast<uint8_t>(preset.category) != m_category) continue;
+        const int visible = row++ - m_firstRow;
+        if (visible < 0 || visible >= rows) continue;
+        const float y = LIST_TOP + visible * m_rowPitch;
+        if (i == m_cursor) {
+            canvas.fillRect(vp.x(MARGIN), vp.y(y), vp.px(224), vp.px(m_rowPitch - 2), core::Color565::CARD_BG);
+            canvas.fillRect(vp.x(MARGIN), vp.y(y), vp.px(3), vp.px(m_rowPitch - 2), core::Color565::CYBER_BLUE);
+        }
+        char bitrate[12];
+        std::snprintf(bitrate, sizeof(bitrate), "%uk", preset.bitrateKbps);
+        const float reserved = vp.textWidthDesign(static_cast<int>(std::strlen(bitrate)), 1) + 8;
+        textFit(canvas, 16, y + 8, 216 - reserved, preset.name,
+                i == m_cursor ? core::Color565::WHITE : core::Color565::TEXT_MUTED);
+        canvas.textRight(230, y + 8, bitrate, core::Color565::TEXT_MUTED);
+    }
+    if (count > rows) canvas.fillRect(vp.x(235), vp.y(LIST_TOP + m_firstRow * 4), vp.px(2), vp.px(18), core::Color565::CYBER_BLUE);
+    canvas.drawLine(vp.x(8), vp.y(PLAYER_TOP), vp.x(232), vp.y(PLAYER_TOP), core::Color565::CARD_BORDER);
+    textFit(canvas, 8, 212, 208, statusText(), statusColorFor(m_radioMgr.getPlaybackState()));
+    textFit(canvas, 8, 226, 208, m_hasSelection ? m_radioMgr.getActivePreset().name : "Select a station", core::Color565::WHITE);
+    if (m_hasSelection) canvas.text(224, 218, ">", core::Color565::CYBER_BLUE);
+}
+
+void RadioApp::renderPlaying(render::GfxCanvas& canvas)
+{
+    const auto& vp = canvas.vp();
+    const uint8_t category = static_cast<uint8_t>(m_radioMgr.getActivePreset().category);
+    char line[96];
+    std::snprintf(line, sizeof(line), "< %s", categoryName(category));
+    canvas.text(8, 10, line, core::Color565::CYBER_BLUE);
+    canvas.drawLine(vp.x(8), vp.y(28), vp.x(232), vp.y(28), core::Color565::CARD_BORDER);
+    const uint8_t size = vp.getWidth() >= 200 ? 2 : 1;
+    textFit(canvas, 8, 40, 224, m_radioMgr.getActivePreset().name, core::Color565::WHITE, size);
+    if (m_audio.sampleRate && m_audio.channels) {
+        std::snprintf(line, sizeof(line), "MP3 %uk %lu.%lukHz", m_audio.bitrateKbps,
+                      static_cast<unsigned long>(m_audio.sampleRate / 1000),
+                      static_cast<unsigned long>((m_audio.sampleRate % 1000) / 100));
+        textFit(canvas, 8, 68, 224, line, core::Color565::TEXT_MUTED);
+        canvas.text(8, 82, m_audio.channels == 2 ? "stereo" : "mono", core::Color565::TEXT_MUTED);
+    } else canvas.text(8, 68, "Audio info pending", core::Color565::TEXT_MUTED);
+    if (m_episodeTitle[0]) {
+        const size_t columns = static_cast<size_t>(224 / vp.charW());
+        char first[96];
+        std::snprintf(first, sizeof(first), "%.*s", static_cast<int>(columns), m_episodeTitle);
+        textFit(canvas, 8, 104, 224, first, core::Color565::WHITE);
+        if (std::strlen(m_episodeTitle) > columns) textFit(canvas, 8, 118, 224, m_episodeTitle + columns, core::Color565::WHITE);
+    }
+    const uint8_t percent = m_audio.bufferPercent > 100 ? 100 : m_audio.bufferPercent;
+    for (int i = 0; i < 8; ++i) {
+        canvas.fillRect(vp.x(8 + i * 28), vp.y(144), vp.px(25), vp.px(8), core::Color565::CARD_BORDER);
+        const int filled = static_cast<int>(percent) * 8 - i * 100;
+        if (filled > 0) canvas.fillRect(vp.x(8 + i * 28), vp.y(144), vp.px(25 * (filled > 100 ? 100 : filled) / 100.0f), vp.px(8), core::Color565::CYBER_BLUE);
+    }
+    std::snprintf(line, sizeof(line), "BUFFER %u%%  GAPS %lu", percent, static_cast<unsigned long>(m_audio.starves));
+    textFit(canvas, 8, 158, 224, line, core::Color565::TEXT_MUTED);
+    textFit(canvas, 8, 176, 224, statusText(), statusColorFor(m_radioMgr.getPlaybackState()));
+    if (m_radioMgr.getPlaybackState() == core::RadioPlaybackState::ERROR_STATE) {
+        const auto error = m_radioMgr.getLastError();
+        const char* hint = error == core::RadioError::NO_NETWORK ? "Open Settings > WiFi" :
+            error == core::RadioError::DECODE_FAILED ? "Codec/format not playable" :
+            error == core::RadioError::STATION_OFFLINE || error == core::RadioError::CONNECT_FAILED ? "Try another station" : "";
+        textFit(canvas, 8, 190, 224, hint, core::Color565::TEXT_MUTED);
+        std::snprintf(line, sizeof(line), "Retry in %us", static_cast<unsigned>(std::ceil(m_radioMgr.retryRemainingSeconds())));
+        textFit(canvas, 8, 204, 224, line, core::Color565::TEXT_MUTED);
+    }
+    canvas.drawLine(vp.x(8), vp.y(222), vp.x(232), vp.y(222), core::Color565::CARD_BORDER);
+    textFit(canvas, 8, 240 - vp.charH() - 2, 224, "ENTER: PAUSE  BACK: LIST", core::Color565::TEXT_MUTED);
+}
+
+void RadioApp::updateRing(float deltaTime)
+{
+    switch (m_radioMgr.getPlaybackState()) {
+        case core::RadioPlaybackState::CONNECTING:
+            m_ring.setPattern(core::LedPattern::CHASE, core::LedPalette::BLUE, 1.5f); break;
+        case core::RadioPlaybackState::PLAYING:
+            m_ring.setPattern(core::LedPattern::METER, core::LedPalette::GREEN);
+            for (uint8_t i = 0; i < core::LED_RING_COUNT && i < core::SPECTRUM_BANDS; ++i) m_ring.setBand(i, m_radioMgr.getSpectrumBand(i));
+            break;
+        case core::RadioPlaybackState::PAUSED:
+            m_ring.setPattern(core::LedPattern::SOLID, core::LedPalette::AMBER.scaled(0.35f)); break;
+        case core::RadioPlaybackState::ERROR_STATE:
+            m_ring.setPattern(core::LedPattern::BLINK, core::LedPalette::RED, 1.5f); break;
+        default: m_ring.off(); break;
     }
     m_ring.update(deltaTime);
 }
-
-// --- Rendering ------------------------------------------------------------
-
-void RadioApp::onRender(render::GfxCanvas& canvas) {
-    canvas.drawCyberBackground(m_animUptime);
-
-    // A single cursor walked down the panel. Every row advances it by the
-    // height the text will really occupy, so rows cannot collide by
-    // construction â€” which is the whole fix, not a tidier way to write the
-    // old one.
-    float y = TOP;
-    renderHeader(canvas, y);
-    renderNowPlaying(canvas, y);
-    renderStationList(canvas, y);
-}
-
-void RadioApp::renderHeader(render::GfxCanvas& canvas, float& y) {
-    const auto& vp = canvas.vp();
-
-    canvas.text(MARGIN, y, "RADIO", core::Color565::CYBER_BLUE, 1);
-
-    // Right-aligned, so it cannot walk into the title as the panel shrinks.
-    // The old layout anchored this at a fixed design x and collided with the
-    // affordance next to it on anything smaller than 240px.
-    char indexBuf[8];
-    snprintf(indexBuf, sizeof(indexBuf), "%d/%d",
-             m_radioMgr.getActiveIndex() + 1, m_radioMgr.getPresetCount());
-    canvas.textRight(RIGHT, y, indexBuf, core::Color565::TEXT_MUTED, 1);
-
-    y += vp.charH(1) + GAP_S;
-
-    const int16_t ruleY = vp.y(y);
-    canvas.drawLine(vp.x(MARGIN), ruleY, vp.x(RIGHT), ruleY, core::Color565::CARD_BORDER);
-    y += GAP_M;
-}
-
-void RadioApp::renderNowPlaying(render::GfxCanvas& canvas, float& y) {
-    const auto& vp = canvas.vp();
-    const auto& preset = m_radioMgr.getActivePreset();
-
-    // Station name is the one thing on this screen worth a large font. Ask for
-    // size 2 and let GfxCanvas step down where there is no room for it (it
-    // fits on 240x240, falls back to size 1 on 128x128), then advance the
-    // cursor by whichever size it actually chose.
-    const uint8_t nameSize = canvas.fittedSize(MARGIN, preset.name, 2);
-    canvas.text(MARGIN, y, preset.name, core::Color565::WHITE, 2);
-    y += vp.charH(nameSize) + GAP_S;
-
-    // Category, plain muted text. It used to sit in a rounded pill whose height
-    // was a design-unit constant; at 0.533 scale that box was 9px tall around
-    // an 8px glyph drawn 2px down, so the text bled through its own border and
-    // the border landed on the card title above it.
-    canvas.text(MARGIN, y, preset.categoryName, core::Color565::CYBER_PURPLE, 1);
-    y += vp.charH(1) + GAP_S;
-
-    const char* status = screenStatusText();
-    if (status && status[0] != '\0') {
-        canvas.text(MARGIN, y, status,
-                    m_browseLeft > 0.0f ? core::Color565::CYBER_ORANGE
-                                        : statusColorFor(m_radioMgr.getPlaybackState()), 1);
-        y += vp.charH(1);
-    }
-    y += GAP_M;
-
-    const int16_t ruleY = vp.y(y);
-    canvas.drawLine(vp.x(MARGIN), ruleY, vp.x(RIGHT), ruleY, core::Color565::CARD_BORDER);
-    y += GAP_M;
-}
-
-void RadioApp::renderStationList(render::GfxCanvas& canvas, float y) {
-    const auto& vp = canvas.vp();
-
-    const float rowPitch = vp.charH(1) + GAP_S + 1.0f;
-    const float bottom   = 240.0f - MARGIN;
-
-    // Draw as many stations as the remaining space really holds. On both panel
-    // sizes this is currently the whole catalogue; the clamp is here so adding
-    // a seventh preset degrades by showing fewer rows rather than by painting
-    // off the bottom edge.
-    int maxRows = static_cast<int>((bottom - y) / rowPitch);
-    if (maxRows < 0) maxRows = 0;
-
-    const uint8_t count  = m_radioMgr.getPresetCount();
-    const uint8_t active = m_radioMgr.getActiveIndex();
-
-    // Keep the highlighted row on screen when the list is longer than the space.
-    uint8_t first = 0;
-    if (maxRows > 0 && count > maxRows && active >= maxRows) {
-        first = static_cast<uint8_t>(active - maxRows + 1);
-    }
-
-    const float textX = MARGIN + MARKER_W + 4.0f;
-
-    for (int row = 0; row < maxRows; ++row) {
-        const uint8_t i = static_cast<uint8_t>(first + row);
-        if (i >= count) break;
-
-        const bool isActive = (i == active);
-        const float rowY = y + static_cast<float>(row) * rowPitch;
-
-        if (isActive) {
-            // A filled bar in the gutter, in the current state's colour. Cheaper
-            // to read at a glance than a ">" glyph and it costs no text column.
-            canvas.fillRect(vp.x(MARGIN), vp.y(rowY), vp.px(MARKER_W),
-                            vp.textHeightPx(1),
-                            m_browseLeft > 0.0f
-                                ? core::Color565::CYBER_ORANGE
-                                : statusColorFor(m_radioMgr.getPlaybackState()));
-        }
-
-        canvas.text(textX, rowY, core::RADIO_PRESETS[i].name,
-                    isActive ? core::Color565::WHITE : core::Color565::TEXT_MUTED, 1);
-    }
-}
-
 } // namespace apps

@@ -9,10 +9,18 @@
 #include <Arduino.h>
 #include <HTTPClient.h>
 #include <WiFi.h>
+
+#include "net/http_transport.h"
 #endif
 
 namespace companion {
 namespace services {
+
+namespace {
+// One HTTPS /health request, verified handshake included, runs on this stack;
+// its low-water mark is logged after every sweep that reached the network.
+constexpr uint32_t TASK_STACK_BYTES = 6144;
+}  // namespace
 
 void DiagService::begin()
 {
@@ -28,7 +36,7 @@ void DiagService::begin()
     TaskHandle_t task = nullptr;
     const BaseType_t created = xTaskCreatePinnedToCore(
         [](void* arg) { static_cast<DiagService*>(arg)->run_task(); },
-        "companion_diag", 6144, this, 1, &task, 0);
+        "companion_diag", TASK_STACK_BYTES, this, 1, &task, 0);
     if (created != pdPASS || !task) {
         Serial.println("[companion/diag] task creation failed");
         vSemaphoreDelete(m_result_mutex);
@@ -116,13 +124,14 @@ void DiagService::run_sweep(bool wifi_connected)
         snprintf(results[1].detail, sizeof(results[1].detail),
                  "%u.%u.%u.%u", gateway[0], gateway[1], gateway[2], gateway[3]);
 
+        net::HttpTransport transport;  // declared first: outlives `http`
         HTTPClient http;
         char url[160];
         snprintf(url, sizeof(url), "%s/health", backend_base_url());
-        if (http.begin(url)) {
+        if (transport.begin(http, url)) {
             http.setConnectTimeout(3000);
             http.setTimeout(5000);
-            const int code = http.GET();
+            const int code = transport.get(http, "companion/diag");
             results[2].outcome = (code >= 200 && code < 300)
                 ? DiagOutcome::OK : DiagOutcome::FAILED;
             snprintf(results[2].detail, sizeof(results[2].detail),
@@ -133,6 +142,9 @@ void DiagService::run_sweep(bool wifi_connected)
         }
         snprintf(results[3].detail, sizeof(results[3].detail),
                  "UNVERIFIED: transport retained");
+        Serial.printf("[companion/diag] stack_hwm=%u/%u\n",
+                      static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)),
+                      static_cast<unsigned>(TASK_STACK_BYTES));
     } else {
         snprintf(results[1].detail, sizeof(results[1].detail), "No gateway");
         snprintf(results[2].detail, sizeof(results[2].detail), "WiFi required");

@@ -2,8 +2,11 @@
 #include <Wire.h>
 #include <math.h>
 #include <string.h>
+#include <atomic>
 #include "driver/i2s.h"
 #include "es8311.h"
+#include "es8311_reg.h"
+#include "es8311_volume.h"
 #include "bsp_pins.h"
 
 /* 与 0.85 板同一套实现（同款 ES8311 + NS4150B，引脚号也完全一致）。
@@ -21,6 +24,10 @@ static const int MCLK_MULTIPLE   = 256;
 static es8311_handle_t s_es    = nullptr;
 static uint32_t        s_rate  = 0;
 static bool            s_ready = false;
+/* The percent last asked for (0..100). The codec register cannot hold it
+ * exactly, see bsp_audio_get_volume(). */
+static std::atomic<int> s_volume_pct{75};
+static const uint8_t   ES8311_REG_DAC_VOLUME = ES8311_DAC_REG32;
 
 /* 芯片 ID 寄存器（0xFD/0xFE）的原始读数。
  * v0.11.0 起**既读也判**：ES8311 数据手册已入档（SOURCES.md §1），
@@ -44,6 +51,33 @@ void bsp_audio_chip_id(uint8_t* id1, uint8_t* id2)
 {
     *id1 = s_chip_id[0];
     *id2 = s_chip_id[1];
+}
+
+static bool codec_read_reg(uint8_t reg, uint8_t* value)
+{
+    Wire.beginTransmission(BSP_ES8311_ADDR);
+    Wire.write(reg);
+    if (Wire.endTransmission(false) != 0) return false;
+    if (Wire.requestFrom((int)BSP_ES8311_ADDR, 1) != 1) return false;
+    *value = Wire.read();
+    return true;
+}
+
+/* Writes REGISTER 0X32 directly rather than through es8311_voice_volume_set():
+ * that one maps 0..100 onto the whole register, up to +32 dB of digital gain,
+ * and is what made loud programme clip. See es8311_volume.h. */
+static bool codec_apply_volume(int percent)
+{
+    const uint8_t reg = es8311_volume::reg_for_percent(percent);
+    Wire.beginTransmission(BSP_ES8311_ADDR);
+    Wire.write(ES8311_REG_DAC_VOLUME);
+    Wire.write(reg);
+    const bool ok = Wire.endTransmission(true) == 0;
+    const int half_db = es8311_volume::kRegZeroDb - reg;  // >= 0: never above 0 dB
+    Serial.printf("[audio] volume %d%% -> DAC 0x%02X (%s%d.%d dB)%s\n", percent, reg,
+                  half_db ? "-" : "", half_db / 2, (half_db % 2) * 5,
+                  ok ? "" : " write failed");
+    return ok;
 }
 
 static bool codec_init(uint32_t sample_rate, int volume)
@@ -76,7 +110,10 @@ static bool codec_init(uint32_t sample_rate, int volume)
         return false;
     }
     es8311_sample_frequency_config(s_es, sample_rate * MCLK_MULTIPLE, sample_rate);
-    es8311_voice_volume_set(s_es, volume, nullptr);
+    if (volume < 0) volume = 0;
+    if (volume > 100) volume = 100;
+    s_volume_pct.store(volume, std::memory_order_relaxed);
+    codec_apply_volume(volume);
     es8311_microphone_config(s_es, false);
     return true;
 }
@@ -154,7 +191,25 @@ void bsp_audio_deinit(void)
 
 void bsp_audio_set_volume(int volume)
 {
-    if (s_es) es8311_voice_volume_set(s_es, volume, nullptr);
+    if (volume < 0) volume = 0;
+    if (volume > 100) volume = 100;
+    s_volume_pct.store(volume, std::memory_order_relaxed);
+    if (s_es) codec_apply_volume(volume);
+}
+
+bool bsp_audio_get_volume(int* volume)
+{
+    if (!s_es || !volume) return false;
+    uint8_t reg = 0;
+    if (!codec_read_reg(ES8311_REG_DAC_VOLUME, &reg)) return false;
+    // Several percents share a register value, so the percent last set is the
+    // answer whenever the codec really holds what it maps to; that keeps
+    // Gemini's write-then-read-back check exact.
+    const int pct = s_volume_pct.load(std::memory_order_relaxed);
+    *volume = reg == es8311_volume::reg_for_percent(pct)
+                  ? pct
+                  : es8311_volume::percent_for_reg(reg);
+    return true;
 }
 
 void bsp_audio_amp(bool on)

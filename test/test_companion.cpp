@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 #include "apps/app_router.h"
 #include "apps/net_diag/app_net_diag.h"
@@ -13,10 +14,12 @@
 #include "core/reminder.h"
 #include "core/time_manager.h"
 #include "ecosystem_protocol.h"
+#include "net/chunked_decoder.h"
 #include "net/json_scan.h"
 #include "net/http_stream.h"
 #include "render/gfx_canvas.h"
 #include "services/http_json.h"
+#include "../boards/touch_lcd_154/es8311_volume.h"
 
 void test_track_is_fixed_and_wraps_distances();
 void test_game_counts_laps_and_freezes_after_finish();
@@ -270,8 +273,8 @@ void test_companion_ble_state_fixture_stays_within_256_bytes() {
         "{\"v\":%u,\"rid\":%lu,\"ok\":true,\"code\":\"STATE\","
         "\"body\":{\"uptime_ms\":%lu,\"battery\":{\"mv\":%lu,"
         "\"level\":100,\"charging\":false},\"wifi\":{\"connected\":true,"
-        "\"rssi\":-127},\"app\":{\"id\":255,\"state\":\"active\","
-        "\"focus\":255}}}",
+        "\"rssi\":-127},\"app\":{\"id\":\"radio\",\"state\":\"active\","
+        "\"rc\":2}}}",
         static_cast<unsigned>(ecp::PROTOCOL_VERSION),
         static_cast<unsigned long>(0xFFFFFFFFUL),
         static_cast<unsigned long>(0xFFFFFFFFUL),
@@ -331,6 +334,232 @@ void test_radio_resolve_parser_joins_relative_urls_and_rejects_overflow() {
         json, "https://worker.example", result));
 }
 
+void radio_key(apps::RadioApp& app, const char* key)
+{
+    core::Intent intent{};
+    intent.type = core::intent_type_for_companion_key(key);
+    app.onIntent(intent);
+}
+
+void radio_tap(apps::RadioApp& app, int16_t x, int16_t y)
+{
+    core::Intent intent{};
+    intent.type = core::IntentType::TAP;
+    intent.x = x;
+    intent.y = y;
+    intent.hasPoint = true;
+    app.onIntent(intent);
+}
+
+void test_radio_browsing_never_changes_the_active_stream_until_confirmed()
+{
+    apps::RadioApp app;
+    app.setBrowseAutoCommit(false);
+    app.onEnter();
+    TEST_ASSERT_TRUE(app.browsing());
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(core::RadioPlaybackState::STOPPED), static_cast<int>(app.getRadioManager().getPlaybackState()));
+    radio_key(app, "right");
+    TEST_ASSERT_EQUAL_UINT8(1, app.category());
+    TEST_ASSERT_EQUAL_UINT8(1, app.cursor());
+    app.onUpdate(3);
+    TEST_ASSERT_EQUAL_UINT8(0, app.getRadioManager().getActiveIndex());
+    radio_key(app, "enter");
+    TEST_ASSERT_FALSE(app.browsing());
+    TEST_ASSERT_EQUAL_UINT8(1, app.getRadioManager().getActiveIndex());
+    app.getRadioManagerMutable().onStreamReady();
+    TEST_ASSERT_TRUE(app.onBack());
+    radio_key(app, "right");
+    TEST_ASSERT_EQUAL_UINT8(2, app.category());
+    TEST_ASSERT_EQUAL_UINT8(1, app.getRadioManager().getActiveIndex());
+    radio_key(app, "enter");
+    TEST_ASSERT_EQUAL_UINT8(4, app.getRadioManager().getActiveIndex());
+    radio_key(app, "right");
+    TEST_ASSERT_EQUAL_UINT8(5, app.getRadioManager().getActiveIndex());
+    radio_key(app, "right");
+    TEST_ASSERT_EQUAL_UINT8(4, app.getRadioManager().getActiveIndex());
+}
+
+void test_radio_touch_and_key_selection_pause_back_are_equivalent()
+{
+    apps::RadioApp touch, key;
+    touch.setBrowseAutoCommit(false);
+    key.setBrowseAutoCommit(false);
+    touch.onEnter(); key.onEnter();
+    RecordingCanvas canvas;
+    touch.onRender(canvas); // installs hit bounds using the actual text metrics
+    radio_tap(touch, 132, 12); // MUSIC
+    radio_key(key, "right"); radio_key(key, "right");
+    radio_tap(touch, 40, 42);
+    radio_key(key, "enter");
+    TEST_ASSERT_EQUAL_UINT8(4, touch.getRadioManager().getActiveIndex());
+    TEST_ASSERT_EQUAL_UINT8(key.getRadioManager().getActiveIndex(), touch.getRadioManager().getActiveIndex());
+    touch.getRadioManagerMutable().onStreamReady(); key.getRadioManagerMutable().onStreamReady();
+    radio_tap(touch, 120, 180); radio_key(key, "enter");
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(core::RadioPlaybackState::PAUSED), static_cast<int>(touch.getRadioManager().getPlaybackState()));
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(key.getRadioManager().getPlaybackState()), static_cast<int>(touch.getRadioManager().getPlaybackState()));
+    radio_tap(touch, 12, 12);
+    TEST_ASSERT_TRUE(key.onBack());
+    TEST_ASSERT_TRUE(touch.browsing());
+    const uint32_t generation = touch.getRadioManager().connectionSequence();
+    radio_tap(touch, 120, 220); // mini player opens the paused stream without reconnecting
+    TEST_ASSERT_FALSE(touch.browsing());
+    TEST_ASSERT_EQUAL_UINT32(generation, touch.getRadioManager().connectionSequence());
+    TEST_ASSERT_TRUE(touch.onBack());
+    TEST_ASSERT_FALSE(touch.onBack());
+}
+
+void test_radio_button_only_categories_and_single_key_auto_commit()
+{
+    apps::RadioApp app;
+    app.setBrowseAutoCommit(false);
+    app.onEnter();
+    for (int i = 0; i < 4; ++i) radio_key(app, "down");
+    TEST_ASSERT_EQUAL_UINT8(2, app.category());
+    radio_key(app, "enter");
+    TEST_ASSERT_EQUAL_UINT8(4, app.getRadioManager().getActiveIndex());
+    apps::RadioApp legacy;
+    legacy.onEnter();
+    radio_key(legacy, "down");
+    TEST_ASSERT_TRUE(legacy.browsing());
+    TEST_ASSERT_EQUAL_UINT8(0, legacy.getRadioManager().getActiveIndex());
+    legacy.onUpdate(2.1f);
+    TEST_ASSERT_FALSE(legacy.browsing());
+    TEST_ASSERT_EQUAL_UINT8(1, legacy.getRadioManager().getActiveIndex());
+}
+
+void test_radio_error_layout_retry_and_episode_title_are_bounded()
+{
+    net::ResolveResult result{};
+    TEST_ASSERT_TRUE(net::parse_resolve_response("{\"success\":true,\"url\":\"http://example.org\",\"episodeTitle\":\"News \\\"Today\\\" \\u4e2d\\n\"}", "", result));
+    TEST_ASSERT_EQUAL_STRING("News \"Today\"   ", result.episode_title);
+    apps::RadioApp app;
+    app.setBrowseAutoCommit(false);
+    app.onEnter();
+    radio_key(app, "enter");
+    app.setEpisodeTitle("A long episode title that must wrap over two rows and then safely truncate before the right edge of the display");
+    apps::RadioAudioInfo info;
+    info.sampleRate = 44100; info.channels = 2; info.bitrateKbps = 128; info.bufferPercent = 62;
+    app.setAudioInfo(info);
+    auto& manager = app.getRadioManagerMutable();
+    manager.onStreamError(core::RadioError::TIMEOUT);
+    manager.update(0.25f);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.75f, manager.retryRemainingSeconds());
+    TEST_ASSERT_EQUAL_STRING("TIMEOUT", app.statusText());
+    RecordingCanvas canvas;
+    app.onRender(canvas);
+    TEST_ASSERT_FALSE(canvas.outOfBounds);
+    manager.onStreamError(core::RadioError::DECODE_FAILED);
+    app.onRender(canvas);
+    TEST_ASSERT_FALSE(canvas.outOfBounds);
+    TEST_ASSERT_EQUAL_STRING("UNSUPPORTED STREAM", app.statusText());
+}
+
+// REGISTER 0X32 above 0xBF is digital gain, which clipped loud radio and music.
+void test_es8311_volume_never_exceeds_0db_and_round_trips() {
+    TEST_ASSERT_EQUAL_UINT8(0x00, es8311_volume::reg_for_percent(0));
+    TEST_ASSERT_EQUAL_UINT8(0x00, es8311_volume::reg_for_percent(-5));
+    TEST_ASSERT_EQUAL_UINT8(0xBF, es8311_volume::reg_for_percent(100));
+    TEST_ASSERT_EQUAL_UINT8(0xBF, es8311_volume::reg_for_percent(250));
+    TEST_ASSERT_EQUAL_UINT8(0xBF - 80, es8311_volume::reg_for_percent(1));   // -40 dB
+    TEST_ASSERT_EQUAL_UINT8(0xBF - 20, es8311_volume::reg_for_percent(75));  // -10 dB
+
+    uint8_t previous = 0;
+    for (int pct = -10; pct <= 110; ++pct) {
+        const uint8_t reg = es8311_volume::reg_for_percent(pct);
+        TEST_ASSERT_TRUE(reg <= 0xBF);
+        TEST_ASSERT_TRUE(reg >= previous);  // louder never maps lower
+        previous = reg;
+        if (pct >= 1 && pct <= 100) {
+            const int back = es8311_volume::percent_for_reg(reg);
+            TEST_ASSERT_TRUE(back >= pct - 1 && back <= pct + 1);
+        }
+    }
+    TEST_ASSERT_EQUAL_INT(0, es8311_volume::percent_for_reg(0x00));
+    TEST_ASSERT_EQUAL_INT(100, es8311_volume::percent_for_reg(0xFF));
+    TEST_ASSERT_EQUAL_INT(1, es8311_volume::percent_for_reg(0x01));
+}
+
+// Feeds `framed` to a fresh decoder in two reads split at `cut` and returns
+// the payload it hands back. `decoder` is left in its final state.
+std::string dechunk_split(net::ChunkedDecoder& decoder, const std::string& framed, size_t cut)
+{
+    decoder.reset();
+    std::string payload;
+    const size_t pieces[2][2] = {{0, cut}, {cut, framed.size()}};
+    for (const auto& piece : pieces) {
+        std::string scratch = framed.substr(piece[0], piece[1] - piece[0]);
+        uint8_t* bytes = reinterpret_cast<uint8_t*>(&scratch[0]);
+        const size_t n = decoder.decode(bytes, scratch.size());
+        payload.append(scratch, 0, n);
+    }
+    return payload;
+}
+
+// FIP and BBC World Service answer HTTP/1.1 with chunked framing; its size
+// lines reached the MP3 decoder and crackled 4-5 times a second.
+void test_chunked_decoder_strips_framing_at_every_split_point()
+{
+    std::string payload;
+    for (int i = 0; i < 300; ++i) {
+        // MP3-like bytes, including sync words and CR/LF inside the payload.
+        static const unsigned char kPattern[] = {0xFF, 0xFB, '\r', '\n', '0', ';', 0x00, 0x90};
+        payload.push_back(static_cast<char>(kPattern[(i * 7) % sizeof(kPattern)] ^ (i & 0x10)));
+    }
+    std::string framed = "a\r\n" + payload.substr(0, 10) + "\r\n";
+    framed += "1F;name=\"x\"\r\n" + payload.substr(10, 31) + "\r\n";
+    framed += "103 \r\n" + payload.substr(41) + "\r\n";  // padding before CRLF
+    framed += "0\r\nX-Trailer: 1\r\n\r\nNOT PAYLOAD";
+
+    net::ChunkedDecoder decoder;
+    for (size_t cut = 0; cut <= framed.size(); ++cut) {
+        const std::string out = dechunk_split(decoder, framed, cut);
+        TEST_ASSERT_EQUAL_UINT32(payload.size(), out.size());
+        TEST_ASSERT_TRUE(out == payload);
+        TEST_ASSERT_TRUE(decoder.done());
+        TEST_ASSERT_FALSE(decoder.failed());
+    }
+
+    // The shape FIP sends (4096 B chunks), read in MSS-sized pieces.
+    std::string fip_payload;
+    std::string fip;
+    for (int chunk = 0; chunk < 3; ++chunk) {
+        const std::string body(4096, static_cast<char>(0xF0 + chunk));
+        fip_payload += body;
+        fip += "1000\r\n" + body + "\r\n";
+    }
+    decoder.reset();
+    std::string out;
+    for (size_t at = 0; at < fip.size(); at += 1436) {
+        std::string scratch = fip.substr(at, 1436);
+        out.append(scratch, 0, decoder.decode(reinterpret_cast<uint8_t*>(&scratch[0]), scratch.size()));
+    }
+    TEST_ASSERT_TRUE(out == fip_payload);
+    TEST_ASSERT_FALSE(decoder.done());  // a live stream never sends the last chunk
+    TEST_ASSERT_FALSE(decoder.failed());
+
+    // Bare LF line ends are tolerated.
+    TEST_ASSERT_TRUE(dechunk_split(decoder, "3\nabc\n0\n\n", 4) == "abc");
+    TEST_ASSERT_TRUE(decoder.done());
+}
+
+void test_chunked_decoder_rejects_malformed_framing()
+{
+    net::ChunkedDecoder decoder;
+    TEST_ASSERT_TRUE(dechunk_split(decoder, "zz\r\nab", 3).empty());
+    TEST_ASSERT_TRUE(decoder.failed());
+    TEST_ASSERT_TRUE(dechunk_split(decoder, "\r\nabc", 1).empty());  // no size digits
+    TEST_ASSERT_TRUE(decoder.failed());
+    TEST_ASSERT_TRUE(dechunk_split(decoder, "123456789\r\n", 5).empty());  // over 32 bits
+    TEST_ASSERT_TRUE(decoder.failed());
+
+    // The payload before the fault is kept; nothing after it is passed on.
+    TEST_ASSERT_TRUE(dechunk_split(decoder, "3\r\nabcX\r\n2\r\nde\r\n", 7) == "abc");
+    TEST_ASSERT_TRUE(decoder.failed());
+    uint8_t more[] = {'2', '\r', '\n', 'd', 'e'};
+    TEST_ASSERT_EQUAL_UINT32(0, decoder.decode(more, sizeof(more)));
+    TEST_ASSERT_FALSE(decoder.done());
+}
+
 } // namespace
 
 void setUp() {}
@@ -343,6 +572,9 @@ int main(int, char**) {
     RUN_TEST(test_all_phase_one_apps_render_on_240_panel);
     RUN_TEST(test_weather_parser_accepts_worker_nested_payload);
     RUN_TEST(test_audio_buffer_and_analyzer_are_bounded);
+    RUN_TEST(test_es8311_volume_never_exceeds_0db_and_round_trips);
+    RUN_TEST(test_chunked_decoder_strips_framing_at_every_split_point);
+    RUN_TEST(test_chunked_decoder_rejects_malformed_framing);
     RUN_TEST(test_audio_arbiter_rejects_lower_priority_and_reports_tts_resume);
     RUN_TEST(test_companion_key_mapping_matches_touch_intents);
     RUN_TEST(test_reminder_touch_and_key_actions_are_equivalent);
@@ -352,6 +584,10 @@ int main(int, char**) {
     RUN_TEST(test_unverified_diag_is_not_reported_as_pass);
     RUN_TEST(test_music_json_array_scanner_keeps_fields_in_their_track);
     RUN_TEST(test_radio_resolve_parser_joins_relative_urls_and_rejects_overflow);
+    RUN_TEST(test_radio_browsing_never_changes_the_active_stream_until_confirmed);
+    RUN_TEST(test_radio_touch_and_key_selection_pause_back_are_equivalent);
+    RUN_TEST(test_radio_button_only_categories_and_single_key_auto_commit);
+    RUN_TEST(test_radio_error_layout_retry_and_episode_title_are_bounded);
     RUN_TEST(test_track_is_fixed_and_wraps_distances);
     RUN_TEST(test_game_counts_laps_and_freezes_after_finish);
     RUN_TEST(test_game_offroad_penalty_and_collision_cooldown_are_bounded);

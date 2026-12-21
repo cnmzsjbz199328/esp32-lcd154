@@ -46,6 +46,10 @@ public:
     }
 
     bool ready() const { return m_attempts > 0 && m_elapsedS >= delaySeconds(); }
+    float remainingSeconds() const {
+        const float left = delaySeconds() - m_elapsedS;
+        return left > 0.0f ? left : 0.0f;
+    }
 
 private:
     float   m_firstDelayS{1.0f};

@@ -1,0 +1,6 @@
+# Host test binaries built by the Makefile
+*.exe
+*.o
+gemini_core_tests
+gemini_link_tests
+backlight_tests

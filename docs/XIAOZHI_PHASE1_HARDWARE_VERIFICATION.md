@@ -1,5 +1,7 @@
 # 小智 Phase 1 实机验证任务书
 
+> **已由 Gemini 取代（2026-12-21）**：本板的小智入口与运行路径已由 Gemini Agent 接替，见 [`GEMINI_AGENT_PORT_PLAN.md`](GEMINI_AGENT_PORT_PLAN.md)。`xiaozhi_*.cpp` 保留在仓库中供参考，但不再参与正常构建；设备 NVS 中的 `xz_cfg` 绑定数据未被读写或擦除。下文保留当时的事实记录，不作改写。
+
 > 面向执行者：本文档假定你没有读过之前的对话历史，只读过（也应该先读）
 > [`CLAUDE.md`](../CLAUDE.md)、[`XIAOZHI_PORT_PLAN.md`](XIAOZHI_PORT_PLAN.md)
 > 和 [`XIAOZHI_PHASE1_IMPLEMENTATION.md`](XIAOZHI_PHASE1_IMPLEMENTATION.md)。

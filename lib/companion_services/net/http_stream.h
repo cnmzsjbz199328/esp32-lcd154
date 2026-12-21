@@ -41,6 +41,7 @@ struct ResolveResult {
     bool proxied{false};
     bool live{false};
     char error[64]{};
+    char episode_title[96]{};
 };
 
 namespace detail {
@@ -101,6 +102,27 @@ inline bool parse_resolve_response(const char* json, const char* backend,
     if (!detail::json_string(json, "url", raw, sizeof(raw)) || raw[0] == '\0') return false;
     detail::json_bool(json, "proxied", out.proxied);
     detail::json_bool(json, "live", out.live);
+    // Optional display text: truncate safely, keep printable ASCII only,
+    // consume escaped quotes and Unicode escapes without printing control data.
+    const char* title = detail::value_after_key(json, "episodeTitle");
+    if (title && *title == '"') {
+        ++title;
+        size_t n = 0;
+        while (*title && *title != '"') {
+            unsigned char c = static_cast<unsigned char>(*title++);
+            if (c == '\\' && *title) {
+                c = static_cast<unsigned char>(*title++);
+                if (c == 'u') {
+                    for (int i = 0; i < 4 && *title && *title != '"'; ++i) ++title;
+                    c = ' ';
+                } else if (c != '"' && c != '\\' && c != '/') c = ' ';
+            }
+            if (n + 1 < sizeof(out.episode_title)) {
+                out.episode_title[n++] = c >= 32 && c <= 126 ? static_cast<char>(c) : ' ';
+            }
+        }
+        out.episode_title[n] = '\0';
+    }
 
     if (raw[0] != '/') {
         if (strlen(raw) + 1 > sizeof(out.url)) return false;
