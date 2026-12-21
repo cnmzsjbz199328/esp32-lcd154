@@ -29,6 +29,8 @@ void bsp_backlight(bool on)
     digitalWrite(BSP_PIN_LCD_BL, on ? HIGH : LOW);
 }
 
+static bool s_brightness_set = false;
+
 extern "C" {
 
 void bsp_display_set_brightness(uint8_t brightness)
@@ -41,6 +43,16 @@ void bsp_display_set_brightness(uint8_t brightness)
     }
     uint32_t duty = (uint32_t)brightness * 255 / 100;
     ledcWrite(0, duty);
+    s_brightness_set = true;
+}
+
+int bsp_display_get_brightness(void)
+{
+    // Read back from the LEDC duty register; the inverse of the mapping above
+    // gives the same percent for every value 0..100.
+    if (!s_brightness_set) return -1;
+    const uint32_t duty = ledcRead(0);
+    return (int)((duty * 100 + 127) / 255);
 }
 
 void bsp_audio_set_volume(uint8_t volume)

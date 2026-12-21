@@ -37,8 +37,8 @@
 #include "imu.h"
 #include "touch.h"
 #include "home_carousel.h"
-#include "xiaozhi_activation.h"
-#include "xiaozhi_ws_session.h"
+#include "gemini_app.h"
+#include "gemini_device.h"
 #include "companion_ui.h"
 #include "home_status.h"
 #include "apps/app_router.h"
@@ -82,7 +82,7 @@ enum class Page {
     NetDiagPage,
     Radio,
     Music,
-    XiaozhiAi,
+    Gemini,
     Racer,
     Starship,
 };
@@ -94,7 +94,7 @@ enum HomeItem {
     HOME_REMINDER,
     HOME_RADIO,
     HOME_MUSIC,
-    HOME_XIAOZHI,
+    HOME_GEMINI,  // was XiaoZhi: same position, Gemini replaces it
     HOME_RACER,
     HOME_STARSHIP,
     HOME_ITEM_COUNT,
@@ -149,10 +149,6 @@ uint8_t s_volume = 75;
 bool s_need_redraw = true;
 bool s_status_rendered = false;
 char s_music_query[32]{};
-XzActivationResult s_xz_activation = XzActivationResult::Pending;
-XzWsResult s_xz_ws = XzWsResult::Idle;
-bool s_xz_ws_started = false;
-bool s_xz_handshake_ok = false;
 
 enum class WifiPhase { List, Password, Connecting };
 constexpr int kWifiScanMax = 8;  // 240x240 has plenty of room
@@ -538,66 +534,6 @@ void render_status_modal() {
 
 }
 
-void render_xiaozhi() {
-    lcd.fillScreen(TFT_BLACK);
-    draw_header("XiaoZhi AI");
-
-    if (s_xz_activation == XzActivationResult::NeedsBinding) {
-        lcd.setTextColor(TFT_YELLOW, TFT_BLACK);
-        lcd.setCursor(4, 24);
-        lcd.print("Bind code:");
-        lcd.setTextColor(TFT_WHITE, TFT_BLACK);
-        lcd.setCursor(4, 44);
-        lcd.print(xiaozhi_activation_code());
-        lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-        lcd.setCursor(4, 72);
-        lcd.print("Open xiaozhi.me");
-        lcd.setCursor(4, 88);
-        lcd.print("/console/agents");
-        lcd.setCursor(4, 112);
-        lcd.print("Then wait for binding");
-    } else if (s_xz_activation == XzActivationResult::Error) {
-        lcd.setTextColor(TFT_RED, TFT_BLACK);
-        lcd.setCursor(4, 28);
-        lcd.print("Activation error");
-        lcd.setTextColor(TFT_WHITE, TFT_BLACK);
-        lcd.setCursor(4, 48);
-        lcd.print(xiaozhi_activation_error());
-    } else if (s_xz_handshake_ok) {
-        lcd.setTextColor(TFT_GREEN, TFT_BLACK);
-        lcd.setCursor(4, 28);
-        lcd.print("Connected");
-        lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-        lcd.setCursor(4, 48);
-        lcd.print("hello handshake OK");
-        lcd.setCursor(4, 68);
-        lcd.print("Session closed");
-    } else if (s_xz_ws == XzWsResult::Error) {
-        lcd.setTextColor(TFT_RED, TFT_BLACK);
-        lcd.setCursor(4, 28);
-        lcd.print("WebSocket error");
-        lcd.setTextColor(TFT_WHITE, TFT_BLACK);
-        lcd.setCursor(4, 48);
-        lcd.print(xiaozhi_ws_error());
-    } else if (s_xz_activation == XzActivationResult::Pending &&
-               WiFi.status() != WL_CONNECTED) {
-        lcd.setTextColor(TFT_YELLOW, TFT_BLACK);
-        lcd.setCursor(4, 28);
-        lcd.print("WiFi not connected");
-        lcd.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-        lcd.setCursor(4, 48);
-        lcd.print("Configure WiFi first");
-    } else {
-        lcd.setTextColor(TFT_YELLOW, TFT_BLACK);
-        lcd.setCursor(4, 28);
-        lcd.print(s_xz_activation == XzActivationResult::Activated
-                      ? "Connecting..."
-                      : "Activating...");
-    }
-
-    draw_footer("KEY hold: back");
-}
-
 void render_page(void) {
     switch (s_page) {
         case Page::Home:       render_home(); break;
@@ -611,11 +547,65 @@ void render_page(void) {
         case Page::NetDiagPage:
         case Page::Radio:
         case Page::Music: companion_ui_render(); break;
-        case Page::XiaozhiAi:  render_xiaozhi(); break;
+        case Page::Gemini:     break;  // gemini_app.cpp owns its own screen
         case Page::Racer:      break;  // racer_app owns its frame timing and drawing
         case Page::Starship:   break;  // starship_app owns its frame timing and drawing
     }
     s_need_redraw = false;
+}
+
+// Opens one Home item. Shared by the Home page's "enter" and by Gemini's
+// open_app tool, so an app opened by voice starts exactly as if tapped.
+void enter_home_item(int item) {
+    if (item == HOME_SETTINGS) {
+        s_page = Page::Settings;
+    } else if (item == HOME_GRAVITY) {
+        s_page = Page::GravityDemo;
+        if (!bsp_demo_gravity_active()) bsp_demo_gravity_toggle();
+    } else if (item == HOME_SCIENCE) {
+        s_companion_return_page = Page::Home;
+        s_page = Page::ScienceLab;
+        companion_ui_enter(apps::AppID::SCIENCE_LAB);
+    } else if (item == HOME_REMINDER) {
+        s_companion_return_page = Page::Home;
+        s_page = Page::Reminder;
+        companion_ui_enter(apps::AppID::REMINDER);
+    } else if (item == HOME_RADIO) {
+        s_companion_return_page = Page::Home;
+        s_page = Page::Radio;
+        companion_ui_enter(apps::AppID::RADIO);
+    } else if (item == HOME_MUSIC) {
+        s_companion_return_page = Page::Home;
+        s_music_query[0] = '\0';
+        s_page = Page::Music;
+        companion_ui_enter(apps::AppID::MUSIC);
+        companion_ui_music_set_query_draft(s_music_query);
+    } else if (item == HOME_GEMINI) {
+        if (gemini_app_enter()) s_page = Page::Gemini;
+    } else if (item == HOME_RACER) {
+        s_page = Page::Racer;
+        racer_app_begin(millis());
+    } else if (item == HOME_STARSHIP) {
+        s_page = Page::Starship;
+        starship_app_begin(millis());
+    }
+}
+
+// Gemini's open_app names apps by these labels (lib/gemini_core/gemini/tool_dispatcher.cpp).
+int home_item_for_app(const char* app) {
+    static const struct {
+        const char* app;
+        int item;
+    } kApps[] = {
+        {"Settings", HOME_SETTINGS}, {"Melon", HOME_GRAVITY}, {"Science", HOME_SCIENCE},
+        {"Reminder", HOME_REMINDER}, {"Radio", HOME_RADIO},   {"Music", HOME_MUSIC},
+        {"Racer", HOME_RACER},       {"Starship", HOME_STARSHIP},
+    };
+    if (!app) return -1;
+    for (const auto& entry : kApps) {
+        if (strcmp(entry.app, app) == 0) return entry.item;
+    }
+    return -1;
 }
 
 // ---- state machine -------------------------------------------------
@@ -633,43 +623,7 @@ void dispatch_key(const char* key, const char* char_val = "") {
             } else if (strcmp(key, "up") == 0 || strcmp(key, "left") == 0) {
                 s_home_focus = home_carousel_navigate(s_home_focus, -1, millis());
             } else if (strcmp(key, "enter") == 0) {
-                if (s_home_focus == HOME_SETTINGS) {
-                    s_page = Page::Settings;
-                } else if (s_home_focus == HOME_GRAVITY) {
-                    s_page = Page::GravityDemo;
-                    if (!bsp_demo_gravity_active()) bsp_demo_gravity_toggle();
-                } else if (s_home_focus == HOME_SCIENCE) {
-                    s_companion_return_page = Page::Home;
-                    s_page = Page::ScienceLab;
-                    companion_ui_enter(apps::AppID::SCIENCE_LAB);
-                } else if (s_home_focus == HOME_REMINDER) {
-                    s_companion_return_page = Page::Home;
-                    s_page = Page::Reminder;
-                    companion_ui_enter(apps::AppID::REMINDER);
-                } else if (s_home_focus == HOME_RADIO) {
-                    s_companion_return_page = Page::Home;
-                    s_page = Page::Radio;
-                    companion_ui_enter(apps::AppID::RADIO);
-                } else if (s_home_focus == HOME_MUSIC) {
-                    s_companion_return_page = Page::Home;
-                    s_music_query[0] = '\0';
-                    s_page = Page::Music;
-                    companion_ui_enter(apps::AppID::MUSIC);
-                    companion_ui_music_set_query_draft(s_music_query);
-                } else if (s_home_focus == HOME_XIAOZHI) {
-                    xiaozhi_ws_abort();
-                    s_xz_activation = XzActivationResult::Pending;
-                    s_xz_ws = XzWsResult::Idle;
-                    s_xz_ws_started = false;
-                    s_xz_handshake_ok = false;
-                    s_page = Page::XiaozhiAi;
-                } else if (s_home_focus == HOME_RACER) {
-                    s_page = Page::Racer;
-                    racer_app_begin(millis());
-                } else if (s_home_focus == HOME_STARSHIP) {
-                    s_page = Page::Starship;
-                    starship_app_begin(millis());
-                }
+                enter_home_item(s_home_focus);
             }
             break;
 
@@ -811,14 +765,9 @@ void dispatch_key(const char* key, const char* char_val = "") {
             }
             break;
 
-        case Page::XiaozhiAi:
-            if (strcmp(key, "back") == 0) {
-                // Always abort, including after a completed handshake: this
-                // makes leaving the page safe for every transient substate.
-                xiaozhi_ws_abort();
-                s_xz_ws_started = false;
-                s_page = Page::Home;
-            }
+        case Page::Gemini:
+            // Leaving goes through Gemini's own closing (bsp_interactive_test_step).
+            gemini_app_key(key, "press", char_val);
             break;
 
         case Page::Racer:
@@ -887,6 +836,13 @@ void poll_touch(void) {
     constexpr uint32_t HOME_TAP_MAX_MS = 600;
 
     const bool touch_down = bsp_touch_read(&p);
+
+    if (s_page == Page::Gemini) {
+        gemini_app_touch(touch_down, p.x, p.y);
+        home_gesture_active = false;
+        touch_down_prev = touch_down;
+        return;
+    }
 
     // Home classifies the complete press/release path so a horizontal swipe
     // cannot accidentally open the item under the finger.  It emits only
@@ -959,7 +915,7 @@ void poll_touch(void) {
             case Page::AboutModal:
             case Page::StatusModal:
             case Page::GravityDemo:
-            case Page::XiaozhiAi:
+            case Page::Gemini:
             case Page::Home:
                 break;
 
@@ -1025,6 +981,8 @@ void poll_local_buttons(void) {
                 if (bsp_demo_gravity_active()) bsp_demo_gravity_toggle();
                 s_page = Page::Home;
                 s_need_redraw = true;
+            } else if (s_page == Page::Gemini) {
+                gemini_app_key("next", "press", "");
             } else {
                 dispatch_key("down");
             }
@@ -1049,31 +1007,36 @@ void poll_local_buttons(void) {
     key_prev = key_now;
 }
 
-void xiaozhi_poll() {
-    const XzActivationResult old_activation = s_xz_activation;
-    const XzWsResult old_ws = s_xz_ws;
-    const bool old_handshake = s_xz_handshake_ok;
+// Gemini step: closing hands over to the next app or to Home; a BLE
+// controller that disappears lets go of whatever it held.
+void gemini_poll() {
+    static bool remote_was_connected = false;
+    const bool remote_connected = ecp_ble_connected();
+    if (remote_was_connected && !remote_connected) gemini_app_remote_lost();
+    remote_was_connected = remote_connected;
 
-    if (!s_xz_ws_started) {
-        s_xz_activation = xiaozhi_activation_step();
-        if (s_xz_activation == XzActivationResult::Activated) {
-            xz::WebsocketConfig config{};
-            if (xz::get_websocket_config(config)) {
-                xiaozhi_ws_begin(config);
-                s_xz_ws_started = true;
-            }
-        }
+    gemini_app_step();
+    const char* open_app = nullptr;
+    char query[sizeof(s_music_query)];
+    if (!gemini_app_take_exit(&open_app, query, sizeof(query))) return;
+    gemini_app_exit();
+    s_page = Page::Home;
+    const int item = home_item_for_app(open_app);
+    if (item >= 0) {
+        s_home_focus = item;
+        enter_home_item(item);
     }
-
-    if (s_xz_ws_started) {
-        s_xz_ws = xiaozhi_ws_step();
-        if (s_xz_ws == XzWsResult::HandshakeOk) s_xz_handshake_ok = true;
+    // open_app with a query: Music searches at once, as if it had been typed
+    // and entered there (the same path as the local keys and BLE input).
+    if (s_page == Page::Music && query[0] != '\0' && companion_ui_music_awaiting_query()) {
+        strncpy(s_music_query, query, sizeof(s_music_query) - 1);
+        s_music_query[sizeof(s_music_query) - 1] = '\0';
+        companion_ui_music_set_query_draft(s_music_query);
+        companion_ui_music_search(s_music_query);
     }
-
-    if (s_xz_activation != old_activation || s_xz_ws != old_ws ||
-        s_xz_handshake_ok != old_handshake) {
-        s_need_redraw = true;
-    }
+    if (s_page == Page::Home) home_carousel_set_focus(s_home_focus);
+    s_need_redraw = true;
+    ecp_ble_notify_state_now();
 }
 
 void show_startup_splash(void) {
@@ -1117,6 +1080,10 @@ void show_startup_splash(void) {
 // tilt does.
 
 extern "C" void bsp_remote_key_event(const char* key, const char* event, const char* char_val) {
+    if (s_page == Page::Gemini) {
+        gemini_app_key(key, event, char_val);  // needs down/up: "space" is held to talk
+        return;
+    }
     if (s_page == Page::Racer) {
         racer_app_handle_key(key, event);
         return;
@@ -1127,6 +1094,10 @@ extern "C" void bsp_remote_key_event(const char* key, const char* event, const c
     }
     if (strcmp(event, "press") != 0 && strcmp(event, "down") != 0) return;
     dispatch_key(key, char_val);
+}
+
+extern "C" void bsp_remote_text_event(const char* session, const char* text, bool final) {
+    if (s_page == Page::Gemini) gemini_app_text(session, text, final);
 }
 
 extern "C" void bsp_remote_imu6_event(uint32_t seq, int16_t ax, int16_t ay, int16_t az,
@@ -1157,6 +1128,18 @@ extern "C" void bsp_remote_volume_event(uint8_t volume) {
     s_need_redraw = true;
 }
 
+// Gemini's brightness and volume tools (gemini_device.cpp) change the same
+// values the Settings page shows. Like Settings, neither is written to NVS.
+void launcher_apply_brightness(uint8_t percent) {
+    s_brightness = percent > 100 ? 100 : percent;
+    bsp_display_set_brightness(s_brightness);
+}
+
+void launcher_apply_volume(uint8_t percent) {
+    s_volume = percent > 100 ? 100 : percent;
+    bsp_audio_set_volume(s_volume);
+}
+
 extern "C" void bsp_app_state_json(JsonObject& app) {
     // Kept to just 2 fields (matches amoled_206/lcd_085/epaper_154): this
     // board's overall state.get payload (wifi/battery/settings/app combined)
@@ -1184,6 +1167,12 @@ extern "C" void bsp_app_state_json(JsonObject& app) {
         app["state"] = starship_app_state_name();
         return;
     }
+    if (s_page == Page::Gemini) {
+        app.clear();
+        app["id"] = "gemini";
+        app["state"] = gemini_app_state_name();
+        return;
+    }
     app["page"] = (int)s_page;
     app["settings_focus"] = s_settings_focus;
 }
@@ -1199,6 +1188,8 @@ extern "C" void bsp_text_prompt_state(JsonObject& state) {
         prompt["session"] = "music.search";
         prompt["label"] = "Search";
         prompt["password"] = false;
+    } else if (s_page == Page::Gemini) {
+        gemini_app_text_prompt(state);
     }
 }
 
@@ -1266,8 +1257,9 @@ void bsp_interactive_test_step(void) {
         return;  // demo owns the screen every frame; skip render() below
     }
 
-    if (s_page == Page::XiaozhiAi) {
-        xiaozhi_poll();
+    if (s_page == Page::Gemini) {
+        gemini_poll();
+        if (s_page == Page::Gemini) return;  // Gemini owns the screen
     }
 
     if (s_page == Page::StatusModal) {

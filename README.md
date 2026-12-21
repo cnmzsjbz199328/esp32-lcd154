@@ -40,8 +40,11 @@ same directory and fill in real values. That file is gitignored.
 
 The board boots into an on-screen Home launcher (Settings, Gravity Ball
 Demo, Dashboard) driven identically by local touch/buttons or by BLE remote
-input from a Cardputer. See `docs/XIAOZHI_PORT_PLAN.md` for planned
-(not yet implemented) XiaoZhi AI voice-assistant integration.
+input from a Cardputer. The Home entry that used to be XiaoZhi is now the
+Gemini Agent voice/text assistant (Gemini Live API over verified TLS); see
+`docs/GEMINI_AGENT_PORT_PLAN.md` for its design, what has been verified and
+what has not yet been tested on hardware. API keys are written to the board
+over USB with `tools/gemini/provision_key.py`, never built into firmware.
 
 See `CLAUDE.md` for architecture details (BSP abstraction layer, BLE
 protocol, dependency rules) aimed at whoever — human or agent — is about to

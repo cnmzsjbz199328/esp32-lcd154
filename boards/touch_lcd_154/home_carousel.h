@@ -9,7 +9,7 @@ enum class HomeCarouselIcon {
     Reminder,
     Radio,
     Music,
-    Xiaozhi,
+    Gemini,  // was Xiaozhi: Gemini Agent took over this entry
     Racer,
     Starship,
 };

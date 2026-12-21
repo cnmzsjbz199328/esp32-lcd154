@@ -1,5 +1,7 @@
 # 小智 AI 接入方案 — Phase 1（协议层，不含语音唤醒）
 
+> **已由 Gemini 取代（2026-12-21）**：本板的小智入口与运行路径已由 Gemini Agent 接替，见 [`GEMINI_AGENT_PORT_PLAN.md`](GEMINI_AGENT_PORT_PLAN.md)。`xiaozhi_*.cpp` 保留在仓库中供参考，但不再参与正常构建；设备 NVS 中的 `xz_cfg` 绑定数据未被读写或擦除。下文保留当时的事实记录，不作改写。
+
 > 目标：让 `touch_lcd_154` 能完成小智官方激活/绑定，并建立一条能收发官方
 > WebSocket 控制消息的会话通道，作为 Home 菜单里的独立一页，不影响其余
 > 页面。**本阶段不做 ESP-SR 唤醒词/AFE/AEC**，语音管线留到 Phase 2 再定

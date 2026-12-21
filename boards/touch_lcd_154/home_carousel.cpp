@@ -37,7 +37,7 @@ const HomeCarouselItem s_items[HOME_CAROUSEL_ITEM_COUNT] = {
     {"Reminder", HomeCarouselIcon::Reminder},
     {"Radio", HomeCarouselIcon::Radio},
     {"Music", HomeCarouselIcon::Music},
-    {"XiaoZhi", HomeCarouselIcon::Xiaozhi},
+    {"Gemini", HomeCarouselIcon::Gemini},
     {"Racer", HomeCarouselIcon::Racer},
     {"Starship", HomeCarouselIcon::Starship},
 };
@@ -199,18 +199,24 @@ void draw_home_icon(Display& canvas, int cx, int cy, int size,
             break;
         }
 
-        case HomeCarouselIcon::Xiaozhi: {
-            const int w = static_cast<int>(0.5f + 44.0f * scale);
-            const int h = static_cast<int>(0.5f + 30.0f * scale);
-            const int radius = max(3, static_cast<int>(0.5f + 7.0f * scale));
-            canvas.drawRoundRect(cx - w / 2, cy - h / 2, w, h, radius, color);
-            canvas.fillCircle(cx - static_cast<int>(8.0f * scale), cy,
-                              max(2, static_cast<int>(2.5f * scale)), color);
-            canvas.fillCircle(cx + static_cast<int>(8.0f * scale), cy,
-                              max(2, static_cast<int>(2.5f * scale)), color);
-            canvas.fillTriangle(cx + w / 4, cy + h / 2,
-                                cx + w / 2, cy + h / 4,
-                                cx + w / 3, cy + h / 2 + max(2, size / 12), color);
+        case HomeCarouselIcon::Gemini: {
+            // A generic four-point sparkle with a small companion star.
+            const int outer = max(6, static_cast<int>(0.5f + 22.0f * scale));
+            const int inner = max(2, static_cast<int>(0.5f + 5.0f * scale));
+            const int x = cx - static_cast<int>(4.0f * scale);
+            const int y = cy + static_cast<int>(3.0f * scale);
+            canvas.fillTriangle(x, y - outer, x - inner, y, x + inner, y, color);
+            canvas.fillTriangle(x, y + outer, x - inner, y, x + inner, y, color);
+            canvas.fillTriangle(x - outer, y, x, y - inner, x, y + inner, color);
+            canvas.fillTriangle(x + outer, y, x, y - inner, x, y + inner, color);
+            const int small = max(3, static_cast<int>(0.5f + 8.0f * scale));
+            const int thin = max(1, static_cast<int>(0.5f + 2.0f * scale));
+            const int sx = cx + static_cast<int>(16.0f * scale);
+            const int sy = cy - static_cast<int>(15.0f * scale);
+            canvas.fillTriangle(sx, sy - small, sx - thin, sy, sx + thin, sy, color);
+            canvas.fillTriangle(sx, sy + small, sx - thin, sy, sx + thin, sy, color);
+            canvas.fillTriangle(sx - small, sy, sx, sy - thin, sx, sy + thin, color);
+            canvas.fillTriangle(sx + small, sy, sx, sy - thin, sx, sy + thin, color);
             break;
         }
 

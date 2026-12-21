@@ -1,6 +1,6 @@
 # Gemini Agent 移植与小智替换计划
 
-日期：2026-12-21。状态：**已调查、待开发；本文件不代表已经实现或真机通过。**
+日期：2026-12-21。状态：**P0～P4 已实现并通过离线检查，已烧录到本板（COM10）并启动；真机功能验收未测（见 §13.4、§13.6）。**
 
 ## 1. 用户目标和边界
 
@@ -179,7 +179,7 @@ MVP 可明确停止媒体且不自动续播，避免后台串音；不能损坏 
 | `get_status` | MVP：真实亮度、音量、WiFi 信号、电量；时间必须来自有效时钟，电池校准未证部分保留 unknown/估算说明 |
 | `adjust_setting` / `set_setting` | MVP 仅开放 brightness/volume；改变当前运行值，默认不持久写 NVS。统一 UI 缓存与 BSP，避免 Settings 下次绘制覆盖结果。quiet/熄屏没有真实服务前不声明 |
 | `get_orientation` | P4：调用本板 IMU，按本板已验证坐标映射，不能套 Cardputer 的符号或宣称有指南针 |
-| `open_app` | P4：只映射实际入口，例如 Settings/Melon/Science/Reminder/Radio/Music/Racer/Starship；必要时明确的 NetDiag 路径。先播完回复并留取消窗口，再关闭 Gemini、释放音频后切页 |
+| `open_app` | P4：只映射实际入口，例如 Settings/Melon/Science/Reminder/Radio/Music/Racer/Starship；必要时明确的 NetDiag 路径。先播完回复并留取消窗口，再关闭 Gemini、释放音频后切页。Music 可带 `query`（用户 2026-12-21 要求“打开 Music 搜某首歌”）：进入后按本机输入同一路径搜索，沿用 Music 自身 10 秒选择窗口后播放第一条 |
 | `get_records` | P4：重新定义为本板 Melon/Racer/Starship 成绩；移除 Slice/Pool/Piano 等不存在字段和持久化假设 |
 | `scan_wifi` | P4：只响应用户查询，异步有界扫描/去重/排序，不传密码，不擅自连接；验证扫描时对话/BLE 是否受影响。用户已允许把附近 SSID 发 Google，界面说明数据用途 |
 | `start_timer` | 后续：本板 Reminder 是时间提醒，不等于源倒计时。要么明确复用其真实能力并调整 schema，要么补独立单调时钟倒计时服务；离开页面仍走时且不覆盖既有提醒 |
@@ -245,7 +245,11 @@ C:\Users\tj169\.cardputer\gemini_api_key_backup2
 ```powershell
 pio run -e touch_lcd_154
 pio test -e native
-# 新增 Gemini 的独立主机测试命令由 P1 落实并写回本节。
+# Gemini 纯核心与链路主机测试（MSYS2 mingw64 g++，C++17，-Werror + UBSan trap）：
+#   bash: export PATH=/c/msys64/mingw64/bin:$PATH; make -C tests/gemini test
+python -B tests/gemini/test_provision_key.py         # 配置脚本离线测试（假串口、假 Key）
+python -B tools/gemini/check_no_keys.py <镜像/目录/日志...>  # 三 Key 精确匹配扫描，只输出通过与否
+python -B tools/gemini/gen_crt_bundle.py             # 重新生成根证书包（certifi 的 Mozilla 列表）
 # 最终交付前按仓库要求 clean 后完整构建；禁止同时跑两份固件编译。
 ```
 
@@ -296,9 +300,127 @@ Key 已获准复用 ~/.cardputer/gemini_api_key、gemini_api_key_backup、gemini
 - [x] 阅读双方架构、目标实际代码/依赖/硬件和源模型路由；确认本次源版本。
 - [x] 用户确认 Gemini 可以代替小智；计划改为单一助手替换。
 - [x] 三项仓库外私有文件存在；用户允许复用，只记录路径，没有导入或服务调用。
-- [ ] P0 基线构建、transport 离线兼容性证据和分配预算。
-- [ ] P1～P4 实现与离线验证。
-- [ ] 正常固件/敏感信息扫描/实际分区与回滚准备。
-- [ ] 新的本次烧录同意、烧录及少量用户手动验收。
+- [x] P0 基线构建、transport 离线兼容性证据和分配预算（2026-12-21）。
+- [x] P1～P4 实现与离线验证（2026-12-21，见下）。
+- [x] 正常固件构建与敏感信息/调试入口镜像检查（2026-12-21）。
+- [x] 实际设备/分区只读核对（2026-12-21，见 13.5）；回滚备份在获准烧录后、写入前进行。
+- [x] 用户本次明确同意后备份并只写 app0，写入与回读校验通过（2026-12-21 18:27～18:31，见 13.6）。
+- [x] USB 写入三 Key，GCHK 三槽均 MATCH（2026-12-21，见 13.7）。
+- [x] 用户追加：Gemini 打开 Music 并搜索指定歌曲（open_app `query`）；代码、离线检查、构建与镜像检查完成，待烧录（见 13.7）。
+- [ ] 烧录搜歌版本（须用户本次同意）与少量用户手动验收（未测）。
+
+### 13.1 P0 基线（2026-12-21）
+
+- 开工前版本控制（2026-12-21 15:05，reflog 可查）：自 master@55500b7 建分支 `feat/gemini-agent`，把当时工作区仅有的未跟踪内容提交为 239edae（两份计划文档）和 ae82c04（5 个参考 MP4），之后工作区干净，再开始移植。
+  证据：15:04:50 的 `git status --short` 只有这 7 个未跟踪文件、没有任何已修改的跟踪文件；15:05:13 两次提交完成；`audio.cpp` 首次出现修改是 17:52（移植进行中）。
+  此后 `audio.cpp/.h`、`board.cpp`、`display.h` 的改动（共 +25 行：音量/亮度读回函数）以及全部新增文件都属于本次移植；按“未经要求不提交或推送”，移植实现一直未提交，直到 2026-12-21 用户要求“对当前的工作区版本控制”，
+  才提交到 `feat/gemini-agent`（含 Music 搜歌与脚本探测改动；未推送）。
+- 基线构建成功：RAM 101,512 B（31.0%）、Flash 1,596,317 B（24.4%）。分区表 `default_16MB.csv`：nvs 0x9000/0x5000、
+  otadata 0xE000、app0 0x10000/0x640000、app1 0x650000、spiffs 0xC90000、coredump 0xFF0000（构建配置，非设备实测）。
+- SDK 事实（Arduino 2.0.17 / ESP-IDF 4.4.7，实际编译/符号检查得出）：
+  - IDF 4.4 的 transport_ws 没有 `get_upgrade_request_status`，无法区分 401/403/429；Arduino WebSockets 2.7.3 有 15 KB 帧限制。
+    因此传输层改为 esp_tls + 自写 RFC 6455 编解码（`lib/gemini_core/gemini/ws_codec.*`），单条消息上限 512 KB，流式读取。
+  - 该版 mbedTLS 关闭 `MBEDTLS_HAVE_TIME_DATE`：证书链日期由 `EspTlsIo::checkPeer()` 在握手后按有效时钟自行检查。
+  - `libmbedtls.a` 有 IDF 的 `esp_crt_bundle_attach`，但 **Arduino 2.0.17 不带证书包**（`_binary_x509_crt_bundle_start` 未定义，首次构建报错）。
+    现用 `tools/gemini/gen_crt_bundle.py` 从 certifi 2024.08.30 的 Mozilla 根列表生成 IDF 4.4 格式包：151 个根、68,907 B、
+    sha256 b88e521c62429eeb47ba7877f0bdc6f657918e82d7634eba341e182e01ef7145（含 GTS Root R1～R4、GlobalSign Root CA）；
+    主题/公钥逐字节取自证书并与 cryptography 交叉核对。经 `board_build.embed_files` 嵌入，`arduino_esp_crt_bundle_set/attach` 校验，
+    强制 `VERIFY_REQUIRED` + 主机名；无 `setInsecure`、无空 CA 分支。
+  - 原子量不放 PSRAM（ESP32-S3 的 S32C1I 不支持外部 RAM）：Gemini 运行体在内部 RAM，大缓冲（环形音频 128 KB、屏幕 115 KB、收发缓冲）在 PSRAM。
+  - 链路任务栈 12 KB（内部 RAM，core 0，优先级 2）；音频任务 4 KB（core 1，优先级 4）；TLS 连接前要求内部空闲 ≥ 52 KB 且最大块 ≥ 17 KB。
+
+### 13.2 实现（P1～P4，2026-12-21）
+
+- `lib/gemini_core/gemini/`：源 core 迁移（conversation、live_parser/messages/setup、routing、tool_dispatcher/result/notice、
+  network_list、provisioning、sample_ring、text_layout、utf8），新增 ws_codec、live_link（源 LiveClient 改写，SessionIo/Network/os_port 抽象）、
+  gemini_config（ConfigStore + 70 B 路由档 v1 + 读回校验 + GCHK 常量时间比较）、sha256、resampler（24→16 kHz 多相 64 抽头）、chat_draft。
+  均为纯 C++17，PC 与板上同一份代码。
+- 板级：`gemini_os.cpp`（FreeRTOS）、`gemini_link_esp.*`（esp_tls、证书日期、BoardNetwork 只等待 WiFi 不启停）、
+  `gemini_audio.*`（共享全双工 I2S 固定 16 kHz、VOICE_TTS 仲裁、半双工、预缓冲 250 ms、关功放后录音）、
+  `gemini_device.*`（亮度/音量经启动器同一缓存写入并硬件读回、时钟、电量估算、RSSI、IMU、成绩、异步 WiFi 扫描）、
+  `lib/nvs_settings/gemini_settings.*`（独立命名空间 `ecp_gemini`，只接受 5 个键名）、`gemini_app.*`（界面/输入/配置/生命周期）。
+- 小智替换：首页第 7 项（索引 6）改为 Gemini（通用闪光图标），`Page::XiaozhiAi` → `Page::Gemini`；`xiaozhi_*.cpp` 不再参与构建，
+  正常镜像中无任何 `xiaozhi` 字符串；`xz_cfg` 未被读写或擦除。
+- 工具（能力矩阵）：get_status、adjust_setting/set_setting（亮度 10～100、音量 0～100，只改运行值不写 NVS）、
+  get_orientation（本板已验证 IMU 映射）、get_records（Melon/Racer/Starship）、open_app（Settings/Melon/Science/Reminder/Radio/Music/Racer/Starship，
+  回答结束后至少 3 s 再关闭 Gemini、释放音频后切页，可点返回取消；Music 可带 `query` 搜歌，见 13.7）、scan_wifi（仅用户询问时异步扫描）。
+  start_timer、list_files、save_note 未声明，收到时答 unsupported。
+- 路由：默认 4 Live 固定；Live 1 只能手动且强制固定；3.8 须本次开机内固定 3.8 完成一次回合后才能在设置中允许；
+  一次连接最多两次握手，按项目组+模型冷却，Ready 后不换模型/Key、不重放。打开 Gemini（有 Key 时）即一次用户发起的连接。
+- 输入等价：触屏（按住「说话」，滑出按钮取消）、BOOT=下一项、KEY 短按=确认（「说话」为点一下开始/再点发送）、KEY 长按=返回、
+  BLE `input.key`（space 按住说话，char/backspace 编辑草稿，断连时取消其按住的录音）、BLE `input.text` 会话 `gemini.chat`
+  （分段拼接，final 发送，草稿上限 160 B）。键盘页通过 `text_prompt` 告知控制器。状态只发 `{"id":"gemini","state":…}`。
+- USB 配置：只在 Gemini 设置页读取串口；`GKEY`/`GKEY2`/`GKEY3`/`GMODEL` 存储后读回，`GCHK:<槽>:<sha256>` 只答 MATCH/MISMATCH/EMPTY。
+  `tools/gemini/provision_key.py <端口> --all --verify`：必须写端口，Key 从本机文件/环境变量读取，不打印、不进命令行。
+- 日志只有数字、状态名和固定词（回合耗时、峰值、内存、失败/提示类别）；关闭原因中的 Key 被 `redactKeys` 删去。
+
+### 13.3 离线验证（2026-12-21，未接触设备或 Google 服务）
+
+| 项目 | 结果 |
+| --- | --- |
+| `make -C tests/gemini test` | 通过：core 333,370 项；link 2,502 项（该数随线程时序略变）。含 >250 KB 分片音频 + 中途 ping + 背压、Setup 2 KB 分片、Key 只在头部、证书/404/403/500/坏 accept/掩码帧/错误采样率/截断 JSON/非 JSON/超大/断线/1011/1007/1000/无时钟超时、两次握手预算与冷却、Ready 后不重试不重放、日志脱敏、重采样、配置读回、GCHK、草稿 |
+| `python -B tests/gemini/test_provision_key.py` | 通过 11 项（假串口、假 Key；输出中无 Key 及其摘要；DTR=1/RTS=0；写入 ≤32 B 分块） |
+| `check_no_keys.py` 自测（假 Key） | 原文、UTF-16、三种 base64 对齐均能检出，干净数据通过 |
+| `pio run -e touch_lcd_154`（clean 后完整构建） | 成功：RAM 102,760 B（31.4%）、Flash 1,990,553 B（30.4%）；新增警告 0（仅既有 LOG_LEVEL/LOG_FORMAT 重定义 6 条）。firmware.bin 1,990,912 B，sha256 3bab663afc00b178335db157bc74977dadbd966aa821d5817cc4ce4a748f375e，副本在仓库外 `C:\Users\tj169\esp32-lcd154-images\gemini-0.24.0-3bab663a\`（附 elf 与 SHA256SUMS） |
+| 三 Key 精确扫描（最终镜像） | 通过：firmware.bin/elf、partitions、bootloader 4 个文件；仓库工作区（含 .pio 构建目录）与本次构建/测试日志 6,276 个文件，均未发现 |
+| 调试入口/小智镜像检查 | 无 `TEST:`/test_console/注入入口；无 xiaozhi/xz_cfg/激活/绑定字符串；证书包已嵌入；配置协议字符串（GKEY/GCHK/GEMINI:*）按设计存在 |
+| `pio test -e native` | 通过：52/52（既有 companion/Racer/Starship 回归，env:native 仍为 C++11） |
+
+### 13.4 未测（需要真机，当前全部未测）
+
+真实 TLS 握手与 Live 会话；连接时内部堆余量（BLE + WiFi 同开）；`[gemini] runtime N bytes` 实际大小；efontCN_14 实测字宽；
+录音/播放音质与重采样听感；扬声器→麦克风串音；触屏命中精度（按钮、键盘 24×32 键、滑动滚动）；BOOT/KEY 映射；
+BLE 控制器按住 space、input.text 分段与断连取消；扫描 WiFi 时对话/BLE 是否受影响；open_app 切到各应用；Gemini 退出后
+Radio/Music 能否再次正常获取音频；亮度/音量工具与 Settings 页显示一致；设置页显示的 Key 状态（三 Key 写入与 GCHK 已通过，见 13.7）；配置清除确认流程；
+写入 Key、打开 Gemini 后 `xz_cfg` 与其他命名空间是否仍保持不变（烧录本身已核对不变，见 13.6）；
+语音/文字让 Gemini 打开 Music 搜歌：模型是否带 `query`、搜索结果与 10 秒后自动播放、中文搜索词在 Music 画面（ASCII 字体）上的显示。
+
+### 13.5 设备只读核对（2026-12-21，未写入）
+
+- 串口枚举：COM10 = USB VID:PID 303A:1001，序列号 28:84:85:56:EC:38，与本板历史记录 MAC 一致；COM19（1A86:FE0C）为其他设备，不触碰。
+- esptool 只读：ESP32-S3 (QFN56) rev v0.2，嵌入 PSRAM 8 MB，MAC 28:84:85:56:ec:38，flash 16 MB（厂商 0x20，器件 0x4018）。
+- 设备分区表（0x8000 读出）与构建的 partitions.bin 逐字节相同：nvs 0x9000/20K、otadata 0xE000/8K、app0 0x10000/6400K、
+  app1 0x650000/6400K、spiffs 0xC90000、coredump 0xFF0000。
+- otadata：条目 0 seq=1（CRC 有效），条目 1 无效 → 当前启动 app0（0x10000）。新镜像 0x1E6100 B，小于 app0 的 0x640000。
+- 拟议写入范围：只写 app0 `0x10000`，不写 bootloader/分区表/otadata，不擦除任何区域；须用户本次明确同意后执行。
+
+### 13.6 烧录记录（2026-12-21 18:27～18:31，用户本次明确同意：先备份，再只写 COM10 的 0x10000）
+
+- 写入前复核：COM10 序列号/MAC 28:84:85:56:EC:38、16 MB flash 不变；设备分区表再次与 partitions.bin 逐字节相同；
+  otadata 与 13.5 读出相同（条目 0 seq=1 有效 → app0）；镜像 SHA256SUMS 三项通过。
+- 仓库外私有备份 `C:\Users\tj169\esp32-lcd154-images\backup-pre-gemini-20261221-182753\`：`old_app0.bin`（0x10000 起整区 0x640000，
+  esptool image_info 校验和与验证哈希均有效，Arduino 2.0.17/IDF 4.4.7 构建）、`otadata.bin`、`partitions_device.bin`、
+  `nvs_PRIVATE.bin` 与 `nvs_after_flash_PRIVATE.bin`（含 WiFi 与 `xz_cfg` 凭据，敏感，不打印、不上传、不入仓库），附 SHA256SUMS。
+  在验收完成前保留。
+- 写入：esptool v4.11.0 `write_flash 0x10000 gemini-0.24.0-3bab663a/firmware.bin`，擦写范围 0x10000～0x1F6FFF（全部在 app0 内），
+  `Hash of data verified`；未写 bootloader/分区表/otadata，未擦除 NVS。
+- 回读：app0 前 0x1E6100 B 与 firmware.bin 逐字节相同；otadata 未变；NVS 按命名空间/键名比较 71/71 条未变、无新增/删除
+  （`xz_cfg`、`ecp_cfg`、`ecp_racer`、`ecp_starship`、`nimble_bond`、WiFi、PHY 校准均在；此时尚无 `ecp_gemini`）。
+- 首次启动串口（复位后约 12 s，USB 重新枚举前的早期行未抓到）：自检 10 PASS / 4 WARN / 0 FAIL，BLE 广播、启动器运行、
+  WiFi 用已保存凭据连接，无崩溃或重启。屏幕与 Gemini 页面未看（未测）。
+- 回滚：`esptool.py --chip esp32s3 -p COM10 write_flash 0x10000 <备份目录>\old_app0.bin`（同样只写 app0；须用户同意）。
+
+### 13.7 写入 Key 与 Music 搜歌（2026-12-21 18:40～18:56）
+
+- 写入 Key（用户确认板子停在 Gemini 设置页后执行；所有输出先经 `check_no_keys.py` 扫描为 PASS 再查看，未出现 Key 或摘要）：
+  - 第 1 次 `provision_key.py COM10 --all --verify`：主 Key 一行发出后 15 s 无回复，脚本退出，备用 Key 未发送。
+  - 一次全零摘要 `GCHK:1:000…`（不对应任何 Key）探测回复 `MISMATCH`，说明主 Key 已被保存。推断：发送时设置页尚未在读串口，
+    该行留在板子 USB 接收缓冲，页面打开后才被解析保存，`SAVED` 发向已关闭的端口。
+  - `--verify`：主 Key MATCH、备用 1/2 EMPTY；随后 `--backup`、`--backup2` 各一次均 saved；最终 `--verify` 三槽均 MATCH。
+  - 改进：脚本在发送任何 Key/模型前先发全零 `GCHK` 探测，3 s 内无回复就退出并说明“未发送任何内容”。离线测试覆盖
+    “页面未开时只发出探测”。写 Key 后的 NVS 尚未回读（下次获准烧录前的备份步骤中按名称比较，预期只新增 `ecp_gemini`）。
+- Music 搜歌（用户要求“比如打开 music 搜索某歌曲，我希望也能实现”）：
+  - `open_app` 新增可选 `query`，只对 Music 有效（其他应用带非空 query → `invalid_args/query_only_for_music`；非字符串或非 UTF-8 → `bad_query`；
+    空串视为不搜索）。清洗：控制字符与连续空白合为一个空格、去首尾空白、只保留完整 UTF-8 字符，最多 31 B（Music 搜索框容量）。
+  - 结果回给模型 `query` 与“约 10 秒后自动播放第一条结果，用户可另选或点返回取消”；字幕提示“打开 Music 搜索「…」”，
+    关闭页显示搜索词。日志不记录搜索词。
+  - Gemini 关闭后启动器进入 Music，把搜索词写入 `s_music_query` 并调用 `companion_ui_music_search()`，与本机按键/BLE 输入同一路径；
+    Music 自己的 10 秒选择窗口到期后播放第一条。搜索走 Music 既有后端（`/api/music/search`，按字节 URL 编码）。
+  - 已知限制（Music 既有）：Music 画面为 6 px ASCII 字体，中文搜索词/歌名会显示为乱码；工具说明因此建议模型在知道英文名或拼音时优先使用。
+  - 离线：主机测试 core 333,530 项、link 2,503 项通过（含 31 B 截断、汉字边界、控制字符、非 UTF-8、其他应用带 query、取消时一并丢弃）；
+    `test_provision_key.py` 14 项通过；`pio run -e touch_lcd_154` 成功（RAM 102,760 B、Flash 1,992,205 B，无新增警告）。
+  - 镜像 `C:\Users\tj169\esp32-lcd154-images\gemini-0.24.0-music-cdd41e19\`：firmware.bin 1,992,576 B（0x1E6780），
+    sha256 cdd41e198dfd99a21b173789f4ddd09d7de845c68d496121e32466e480ef1bd2；分区表与上次相同；三 Key 扫描 PASS；
+    无调试入口/小智字符串。尚未烧录。
 
 开发启动后在此记录结果，不把本次计划调查改写成已完成移植。

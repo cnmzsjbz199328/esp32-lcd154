@@ -16,6 +16,10 @@ bool   bsp_audio_init(uint32_t sample_rate = 16000, int volume = 75);
  * 详见 audio.cpp 里这个函数上方的注释。换采样率更不要用 deinit+init。 */
 void   bsp_audio_deinit(void);
 void   bsp_audio_set_volume(int volume);
+/* Reads the volume back from the ES8311 register (0..100, the inverse of
+ * bsp_audio_set_volume's mapping). False if the codec is not there or the
+ * I2C read failed. Used where a change must be confirmed, e.g. Gemini tools. */
+bool   bsp_audio_get_volume(int* volume);
 void   bsp_audio_amp(bool on);
 size_t bsp_audio_write_mono(const int16_t* samples, size_t count);
 /* Blocking interleaved-stereo write for worker tasks. `frame_count` counts

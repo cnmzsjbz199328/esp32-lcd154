@@ -157,6 +157,12 @@ void bsp_audio_set_volume(int volume)
     if (s_es) es8311_voice_volume_set(s_es, volume, nullptr);
 }
 
+bool bsp_audio_get_volume(int* volume)
+{
+    if (!s_es || !volume) return false;
+    return es8311_voice_volume_get(s_es, volume) == ESP_OK;
+}
+
 void bsp_audio_amp(bool on)
 {
     digitalWrite(BSP_PIN_PA_CTRL, on ? HIGH : LOW);

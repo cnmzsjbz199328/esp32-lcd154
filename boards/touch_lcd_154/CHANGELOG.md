@@ -1,5 +1,51 @@
 # [Unreleased] - 2026-08-20
 
+## Gemini Agent replaces XiaoZhi (board version 0.24.0) — 2026-12-21
+
+The Home entry at index 6 is now Gemini Agent: Gemini Live voice and text
+chat with subtitles, brightness/volume/status/orientation/records/app/WiFi-scan
+tools, three API key slots with project-grouped cooldowns, at most two
+connection attempts per user request and no retry or replay once a session is
+ready (docs/GEMINI_AGENT_PORT_PLAN.md). The core is ported from
+cardputer-adv feat/gemini-agent@4cbdf7c into `lib/gemini_core` (plain C++17,
+host-tested); the WebSocket layer is new because ESP-IDF 4.4's transport and
+the Arduino WebSockets library cannot carry Live's large frames or report
+upgrade failures.
+
+- TLS: esp_tls with an embedded Mozilla root bundle (Arduino 2.0.17 ships
+  none), host-name check and certificate dates checked against the clock.
+- Audio: the shared full-duplex I2S port at 16 kHz, 24→16 kHz resampling,
+  half duplex, VOICE_TTS through the one audio arbiter.
+- Input: touch (hold to talk, on-screen ASCII keyboard), BOOT/KEY and BLE
+  `input.key`/`input.text` (`gemini.chat`) reach the same actions.
+- Keys: NVS namespace `ecp_gemini` only, written with
+  `tools/gemini/provision_key.py` while the settings page is open; `xz_cfg`
+  and every other setting are left untouched.
+- XiaoZhi's `xiaozhi_*.cpp` are excluded from the build; the firmware builds
+  with `-std=gnu++17`.
+- Music search by voice: `open_app` takes an optional `query` for Music
+  (whole UTF-8 characters, at most 31 bytes, control characters and extra
+  spaces removed). After Gemini closes, Music opens and searches it as if it
+  had been typed there; its own 10 s selection window then plays the top hit.
+- `provision_key.py` first sends an all-zero `GCHK` probe and sends no key or
+  model unless the settings page answers it, so a key line can no longer wait
+  in the board's USB buffer and be stored later.
+
+### Verification
+
+- Host tests (`make -C tests/gemini test`): core 333,530 and link 2,503
+  checks passed; `tests/gemini/test_provision_key.py` 14 checks passed.
+- `pio test -e native`: 52/52 passed (before the Music search change, which
+  does not touch `env:native`).
+- `pio run -e touch_lcd_154`: PASS; 102,760 B RAM, 1,992,205 B flash.
+- Image, repository and log scan for the three local keys: none found.
+- First image (sha256 3bab663a…) written to app0 of COM10 only, with esptool
+  hash verification; app0 read back identical, otadata and all 71 NVS entries
+  unchanged; boot self-test 10 PASS / 4 WARN / 0 FAIL. The three keys were
+  then stored over USB and each reported MATCH by `GCHK`.
+- Not yet run on hardware: Gemini sessions, the tools, Music search and
+  everything else in the plan's §13.4.
+
 ## Radio / Music playback plan — Phase A
 
 Added the asynchronous Radio resolve path under `companion_services` and wired
