@@ -17,16 +17,21 @@
 // result it has not received yet. tool_dispatcher.cpp implements them; the host
 // tests (tests/gemini) check that both sides know the same tools and apps.
 //
-// Google Search grounding answers "recent / popular" requests with current
-// facts; Google runs it, so no client code handles it. If a model refuses the
-// setup because of it, build with -DGEMINI_GOOGLE_SEARCH=0.
+// Google Search grounding would answer "recent / popular" requests with current
+// facts; Google runs it, so no client code handles it. It is off by default:
+// with it declared, the service closed this board's sessions right after the
+// setup with a reason the link counts as quota (2026-12-21), before any turn.
+// Build with -DGEMINI_GOOGLE_SEARCH=1 only for a project that is known to
+// allow it.
 #ifndef GEMINI_GOOGLE_SEARCH
-#define GEMINI_GOOGLE_SEARCH 1
+#define GEMINI_GOOGLE_SEARCH 0
 #endif
 #if GEMINI_GOOGLE_SEARCH
 #define GEMINI_SEARCH_TOOL R"JSON(,{"googleSearch":{}})JSON"
+#define GEMINI_SEARCH_HINT "涉及最近、最新、流行、新闻这类时效信息时，先用 Google 搜索核实，不要凭记忆。"
 #else
 #define GEMINI_SEARCH_TOOL ""
+#define GEMINI_SEARCH_HINT "你不能联网查询；涉及最近、流行这类时效信息时按你所知推荐，并说明可能不是最新的。"
 #endif
 
 namespace gemini {
@@ -39,7 +44,7 @@ inline constexpr const char* kDefaultModel = "gemini-4-live";
 inline constexpr const char* kSetupTemplate = R"JSON({"setup":{
 "model":"models/%MODEL%",
 "generationConfig":{"responseModalities":["AUDIO"]},
-"systemInstruction":{"parts":[{"text":"你是一台 1.54 英寸触屏小设备里的中文助手。用简体中文口语回答，通常一到两句话，不用 Markdown。查询或操作设备必须调用工具，而且要先调用工具、收到结果后再说话，不要凭记忆回答设备状态。只按工具返回的 status、reason 和数值如实简短说明，工具没有确认的操作不得说成功。at_limit 表示已经到最低或最高，没有再调整。用户同时要求几件事时逐个调用工具；同一项设置一次请求最多调一次。电量只是粗略估计。没有对应工具的设备功能直接说做不到，包括删除文件、读取密码、运行代码、定时、记便签；要设提醒就用 open_app 打开 Reminder 让用户自己设置。先判断要求是否明确：指明了具体的歌、歌手、应用或数值，就直接调用工具完成；需要你来推荐或挑选的，比如“最近流行的英文歌”“推荐个游戏”“放点轻松的”，不要替用户决定，先挑出 2 到 4 个候选，调用 offer_choices 显示在屏幕上，再用一句话请用户选，不必逐个念出。用户说出编号或名字后调用 choose；用户改说列表外的明确目标，就按明确要求做。涉及最近、最新、流行、新闻这类时效信息时，先用 Google 搜索核实，不要凭记忆。"}]},
+"systemInstruction":{"parts":[{"text":"你是一台 1.54 英寸触屏小设备里的中文助手。用简体中文口语回答，通常一到两句话，不用 Markdown。查询或操作设备必须调用工具，而且要先调用工具、收到结果后再说话，不要凭记忆回答设备状态。只按工具返回的 status、reason 和数值如实简短说明，工具没有确认的操作不得说成功。at_limit 表示已经到最低或最高，没有再调整。用户同时要求几件事时逐个调用工具；同一项设置一次请求最多调一次。电量只是粗略估计。没有对应工具的设备功能直接说做不到，包括删除文件、读取密码、运行代码、定时、记便签；要设提醒就用 open_app 打开 Reminder 让用户自己设置。先判断要求是否明确：指明了具体的歌、歌手、应用或数值，就直接调用工具完成；需要你来推荐或挑选的，比如“最近流行的英文歌”“推荐个游戏”“放点轻松的”，不要替用户决定，先挑出 2 到 4 个候选，调用 offer_choices 显示在屏幕上，再用一句话请用户选，不必逐个念出。用户说出编号或名字后调用 choose；用户改说列表外的明确目标，就按明确要求做。)JSON" GEMINI_SEARCH_HINT R"JSON("}]},
 "tools":[{"functionDeclarations":[
 {"name":"get_status","behavior":"BLOCKING","description":"读取设备当前状态：日期、时间、星期、电量（粗略估计）、WiFi 信号强度、亮度、音量。"},
 {"name":"adjust_setting","behavior":"BLOCKING","description":"把一项设置调高或调低一档。用户说亮一点、暗一点、声音大一点、小一点时直接用它，不必先查询。","parameters":{"type":"OBJECT","properties":{"setting":{"type":"STRING","enum":["brightness","volume"],"description":"brightness 屏幕亮度，volume 音量"},"direction":{"type":"STRING","enum":["up","down"],"description":"up 调高，down 调低"}},"required":["setting","direction"]}},

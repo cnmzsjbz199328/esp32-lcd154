@@ -45,6 +45,15 @@ Key/正常镜像检查 PASS。2026-12-21 20:38～20:40 核对设备与分区后�
 屏障修复），回读一致，otadata 未变，自检 10 PASS / 4 WARN / 0 FAIL。Google Search 是否被服务端接受、
 模型是否按规则给选项、屏幕选择与选后打开 Music 均真机未测（移植计划 §13.14）。
 
+Google Search 默认关闭：8de8ecc7 每次进入都在 WebSocket 连上、发出 setup 后被服务端关闭，
+归为“服务限额”（固定 4 Live 不换模型，限额按设计不换 Key，只握手一次）。同一代码仅去掉
+`googleSearch` 声明、提示词改为“不能联网查询，按所知推荐并说明可能不是最新”，
+同一 Key/模型即一次握手到 Ready 并完成一个回合，判定为 Google Search 所致
+（服务端原文未记录）。需要时可用 `-DGEMINI_GOOGLE_SEARCH=1` 为允许搜索的项目构建。
+主机测试 core 333,897、link、backlight 通过；clean 构建 Flash 1,999,065 B；镜像 cafcbc5c…
+（1,999,424 B）检查与 Key 扫描 PASS；已只写 COM10/app0，回读一致，otadata 未变，
+自检 10 PASS / 4 WARN / 0 FAIL。先给选项的流程仍未在真机上观察到（§13.15）。
+
 The Home entry at index 6 is now Gemini Agent: Gemini Live voice and text
 chat with subtitles, brightness/volume/status/orientation/records/app/WiFi-scan
 tools, three API key slots with project-grouped cooldowns, at most two

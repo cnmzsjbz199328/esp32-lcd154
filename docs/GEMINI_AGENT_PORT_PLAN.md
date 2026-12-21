@@ -1,6 +1,6 @@
 # Gemini Agent 移植与小智替换计划
 
-日期：2026-12-21。状态：**歌曲播放及播放后退出 Music 重进 Gemini 已获用户确认，f2938938 串口亦有一次 Ready 证据。亮度的 PWM 写后同步回归已通过，新版实际调暗待用户确认（未测，见 §13.12～§13.13）。当前设备为 8de8ecc7（工具屏障修复 + 先给选项再执行 + Google Search），已只写 app0、回读一致并通过启动自检；新功能真机未测（见 §13.14），回滚镜像 28cefd55。**
+日期：2026-12-21。状态：**歌曲播放及播放后退出 Music 重进 Gemini 已获用户确认，f2938938 串口亦有一次 Ready 证据。亮度的 PWM 写后同步回归已通过，新版实际调暗待用户确认（未测，见 §13.12～§13.13）。当前设备为 cafcbc5c（工具屏障修复 + 先给选项再执行，Google Search 默认关闭），已只写 app0、回读一致并通过启动自检，一次连接到 Ready 并完成一个回合；8de8ecc7 因声明 Google Search 在 setup 后被以“限额”关闭（见 §13.15）。选项流程真机未观察到，回滚镜像 28cefd55。**
 
 ## 1. 用户目标和边界
 
@@ -181,7 +181,7 @@ MVP 可明确停止媒体且不自动续播，避免后台串音；不能损坏 
 | `adjust_setting` / `set_setting` | MVP 仅开放 brightness/volume；改变当前运行值，默认不持久写 NVS。统一 UI 缓存与 BSP，避免 Settings 下次绘制覆盖结果。quiet/熄屏没有真实服务前不声明 |
 | `get_orientation` | P4：调用本板 IMU，按本板已验证坐标映射，不能套 Cardputer 的符号或宣称有指南针 |
 | `open_app` | P4：只映射实际入口，例如 Settings/Melon/Science/Reminder/Radio/Music/Racer/Starship；必要时明确的 NetDiag 路径。先播完回复并留取消窗口，再关闭 Gemini、释放音频后切页。Music 可带 `query`（用户 2026-12-21 要求“打开 Music 搜某首歌”）：进入后按本机输入同一路径搜索，沿用 Music 自身 10 秒选择窗口后播放第一条 |
-| `offer_choices` / `choose` | 用户 2026-12-21 追加：推荐类请求先在屏幕列 2～4 个 Music 歌名或应用，用户选定后才打开；屏幕触摸/按键/BLE 与语音 `choose` 两条路径，同回合不能自选。服务端 `googleSearch` 只提供时效信息，不是本机工具（见 13.14） |
+| `offer_choices` / `choose` | 用户 2026-12-21 追加：推荐类请求先在屏幕列 2～4 个 Music 歌名或应用，用户选定后才打开；屏幕触摸/按键/BLE 与语音 `choose` 两条路径，同回合不能自选。服务端 `googleSearch` 默认不声明：本项目 Key 声明后 setup 即被以“限额”关闭（见 13.14～13.15） |
 | `get_records` | P4：重新定义为本板 Melon/Racer/Starship 成绩；移除 Slice/Pool/Piano 等不存在字段和持久化假设 |
 | `scan_wifi` | P4：只响应用户查询，异步有界扫描/去重/排序，不传密码，不擅自连接；验证扫描时对话/BLE 是否受影响。用户已允许把附近 SSID 发 Google，界面说明数据用途 |
 | `start_timer` | 后续：本板 Reminder 是时间提醒，不等于源倒计时。要么明确复用其真实能力并调整 schema，要么补独立单调时钟倒计时服务；离开页面仍走时且不覆盖既有提醒 |
@@ -316,7 +316,8 @@ Key 已获准复用 ~/.cardputer/gemini_api_key、gemini_api_key_backup、gemini
 - [x] 用户追加：Gemini 打开 Music 并搜索指定歌曲（open_app `query`）；代码、离线检查、构建与镜像检查完成，待烧录（见 13.7）。
 - [x] 用户本次同意后烧录搜歌版本，app0 回读一致、otadata 未变，自检 10 PASS / 4 WARN / 0 FAIL（见 13.9）。
 - [x] 搜歌版本升级后三槽 GCHK 均 MATCH（见 13.9）。
-- [x] 用户追加：推荐类请求先给选项、选后再执行（offer_choices/choose + Google Search）；离线测试、构建、镜像检查与只写 app0 完成，模型行为与选项交互真机未测（见 13.14）。
+- [x] 用户追加：推荐类请求先给选项、选后再执行（offer_choices/choose）；离线测试、构建、镜像检查与只写 app0 完成，模型行为与选项交互真机未测（见 13.14）。
+- [x] Google Search 导致 setup 后“服务限额”，默认关闭后重新烧录，一次连接 Ready 并完成一个回合（见 13.15）。
 - [ ] 少量用户手动真机功能验收（未测）。
 
 ### 13.1 P0 基线（2026-12-21）
@@ -592,5 +593,27 @@ Radio/Music 能否再次正常获取音频；亮度/音量工具与 Settings 页
   `C:\Users\tj169\esp32-lcd154-images\verify-choices-20261221-203835\`，日志查看前 Key 扫描均 PASS。
 - 真机未测：Live 服务端是否接受 googleSearch 与新 setup；模型是否按规则调用 offer_choices/choose；
   列表显示、触摸/按键/BLE 选择、返回收起、选后打开 Music 搜歌。若 setup 被拒，先用 `-DGEMINI_GOOGLE_SEARCH=0` 重建排查。
+
+### 13.15 Google Search 导致“服务限额”，改为默认关闭（2026-12-21 21:40～21:56）
+
+- 用户反馈 8de8ecc7 每次进入都显示“服务限额”，并问模型替补和 Key 轮询是否失效。
+  被动串口（仓库外 `diag-quota-20261221-214047\`，Key 扫描 PASS）：TLS 与 WebSocket 升级成功（connected in 1916 ms），
+  未到 ready 即 `phase failed … handshakes 1`、`failure: quota`。服务端关闭原因不写日志；`server closed: code=` 一行也没有采到
+  （同次日志有行内字节丢失，见下）。原因文本含 quota/exhausted/billing/rate limit 之一才会归为 Quota。
+- 路由按 §9.2 原设计执行，并非失效：当前为“固定 4 Live”，不换模型；限额不换 Key（只有 KeyRejected 才换）；
+  Ready 前失败但两项都不适用，所以只握手一次。另记：`RoutePlan::first()` 只看第一把可用 Key，
+  即使三把 Key 标为不同项目分组，限额冷却时也不会试其他分组的 Key，是否改为“限额时换到不同分组的 Key”待用户决定。
+- 对照：同一代码只把 `GEMINI_GOOGLE_SEARCH` 默认改为 0，提示词改为“不能联网查询，按所知推荐并说明可能不是最新”，
+  其余不变。主机测试 core 333,897（setup 5,414 B/3 片，检查不含 googleSearch/Google）、link、backlight 通过，
+  `-DGEMINI_GOOGLE_SEARCH=1` 分支编译通过；clean 构建 RAM 102,776 B、Flash 1,999,065 B；镜像无 googleSearch，
+  其余正常镜像检查与 Key 扫描 PASS。镜像 `gemini-0.24.0-choices-nosearch-cafcbc5c\`，firmware.bin 1,999,424 B，
+  sha256 `cafcbc5c0a36617c570726059d2247dc751c29890b54c3529307e0b3344fe60b`。
+- 按 §11 持续授权只写 COM10/app0：MAC、16 MB、分区表与镜像一致核对通过；写入哈希校验通过，回读逐字节一致，otadata 未变；
+  自检 10 PASS / 4 WARN / 0 FAIL、launcher active。证据 `verify-nosearch-20261221-214825\`，日志 Key 扫描 PASS。
+- 结果：同一 Key/模型下 `phase ready … handshakes 1`，完成 1 个回合（工具 ok，随后打开 Radio），underruns 0。
+  据此判定 Google Search 声明是这次 setup 被拒的原因（具体服务端原因文本未知，推测为该项目不可用搜索/计费限制）。
+  这一回合没有出现 `options offered`，用户说了什么不在日志中；先给选项的流程仍未在真机上观察到。
+- 已知日志问题（既有，未修）：链路任务的串口行有时丢字节（如 `heap before tls:` 后的数值、`connected in` 截断、
+  `server closed` 整行缺失）；只影响诊断，不影响功能。
 
 开发启动后在此记录结果，不把本次计划调查改写成已完成移植。

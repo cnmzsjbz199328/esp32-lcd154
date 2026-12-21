@@ -927,8 +927,16 @@ static void testSetupTools()
         CHECK(b.run(name, R"({"bad":1})") == "invalid_args");
     }
     CHECK(declared == 9);
-    // Grounding is Google's own tool, run on its side: nothing to dispatch.
+    // Grounding is Google's own tool, run on its side: nothing to dispatch. It is
+    // declared, and the prompt mentions it, only when the build turns it on.
+#if GEMINI_GOOGLE_SEARCH
     CHECK(std::strstr(kSetupTemplate, "]},{\"googleSearch\":{}}],") != nullptr);
+    CHECK(std::strstr(kSetupTemplate, "Google 搜索") != nullptr);
+#else
+    CHECK(std::strstr(kSetupTemplate, "googleSearch") == nullptr);
+    CHECK(std::strstr(kSetupTemplate, "Google") == nullptr);
+    CHECK(std::strstr(kSetupTemplate, "\n]}],\n\"realtimeInputConfig\"") != nullptr);
+#endif
     // Tools of the Cardputer that this board does not have are not declared.
     for (const char* name : {"start_timer", "list_files", "save_note"}) {
         CHECK(!std::strstr(kSetupTemplate, (std::string("\"") + name + "\"").c_str()));
