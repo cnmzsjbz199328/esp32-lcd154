@@ -43,9 +43,11 @@ bool text_names_non_mp3_format(const char* text)
 }  // namespace
 
 // Adapts a net::HttpStreamClient to the Mp3Source interface bsp_mp3 expects.
-// The HTTP GET happens lazily on the first read() call, which the decoder
-// task makes -- never the UI thread -- so resolving+opening a radio/music
-// stream never blocks companion_ui's step().
+// The HTTP GET happens lazily on the first read() call, which bsp_mp3's
+// feeder task makes -- never the UI thread -- so resolving+opening a
+// radio/music stream never blocks companion_ui's step(). That includes the
+// TLS handshake of an HTTPS stream, which is why the feeder's stack is sized
+// for it (FEED_STACK_BYTES in bsp_mp3.cpp).
 class HttpMp3Source final : public Mp3Source {
 public:
     void reset(const char* url)

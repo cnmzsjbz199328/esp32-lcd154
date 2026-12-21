@@ -25,6 +25,12 @@ constexpr uint32_t STARVE_LIMIT = 500;
 // stalling PCM output directly. ~1-2s of audio at typical bitrates.
 constexpr size_t RING_BYTES = 32 * 1024;
 constexpr uint32_t FEED_IDLE_DELAY_MS = 2;
+// The feeder makes a network source's first read(), which opens the stream:
+// for an HTTPS station the whole TLS handshake runs on this stack. 4096 B
+// overflowed on hardware while verifying an ECDSA P-384 server key exchange
+// (core dump, 2026-12-21); 8192 B matches the companion_radio task that does
+// the same kind of HTTPS request. The "[mp3] end" line logs the low-water mark.
+constexpr uint32_t FEED_STACK_BYTES = 8192;
 
 HMP3Decoder s_decoder = nullptr;
 TaskHandle_t s_task = nullptr;
@@ -341,11 +347,13 @@ Mp3State decode(Mp3Source* source, core::AudioOwner owner)
         result = s_stop_requested.load(std::memory_order_acquire)
             ? Mp3State::IDLE : Mp3State::DONE;
     }
-    Serial.printf("[mp3] end: %u PCM frames, %u bad frames, %u starves, state=%s\n",
+    Serial.printf("[mp3] end: %u PCM frames, %u bad frames, %u starves, state=%s, feed_hwm=%u/%u\n",
                   static_cast<unsigned>(s_frames.load()),
                   static_cast<unsigned>(s_bad_frames.load()),
                   static_cast<unsigned>(s_starves.load()),
-                  bsp_mp3_state_text(result));
+                  bsp_mp3_state_text(result),
+                  static_cast<unsigned>(uxTaskGetStackHighWaterMark(s_feed_task)),
+                  static_cast<unsigned>(FEED_STACK_BYTES));
     return result;
 }
 
@@ -457,7 +465,7 @@ bool bsp_mp3_start(void)
     // decode+I2S-write moves to core 1 so WiFi-side scheduling jitter can
     // no longer stall PCM output directly (Phase 6 step 3).
     TaskHandle_t feed_task = nullptr;
-    if (xTaskCreatePinnedToCore(feed_task_entry, "mp3_feed", 4096, nullptr, 1,
+    if (xTaskCreatePinnedToCore(feed_task_entry, "mp3_feed", FEED_STACK_BYTES, nullptr, 1,
                                 &feed_task, 0) != pdPASS || !feed_task) {
         Serial.println("[mp3] feeder task creation failed");
         heap_caps_free(s_ring_buf);
