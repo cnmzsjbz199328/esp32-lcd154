@@ -35,6 +35,9 @@ public:
     virtual void drawText(int16_t x, int16_t y, const char* text, uint16_t color, uint8_t size = 1) = 0;
 
     virtual bool compactUi() const { return false; }
+    virtual int16_t textWidth(const char* text, uint8_t size = 1) const {
+        return text ? m_viewport.textWidthPx(static_cast<int>(strLen(text)), size) : 0;
+    }
 
     // --- Text ---
     //

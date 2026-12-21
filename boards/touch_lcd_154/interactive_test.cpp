@@ -609,7 +609,7 @@ int home_item_for_app(const char* app) {
 }
 
 // ---- state machine -------------------------------------------------
-void dispatch_key(const char* key, const char* char_val = "") {
+void dispatch_key(const char* key, const char* char_val = "", int16_t x = -1, int16_t y = -1) {
     const Page old_page = s_page;
     const int old_focus = s_settings_focus;
     const int old_home_focus = s_home_focus;
@@ -734,7 +734,7 @@ void dispatch_key(const char* key, const char* char_val = "") {
         case Page::Reminder:
         case Page::NetDiagPage:
         case Page::Radio:
-            companion_ui_handle_key(key);
+            companion_ui_handle_key(key, x, y);
             if (companion_ui_exit_requested()) {
                 companion_ui_end();
                 s_page = s_companion_return_page;
@@ -836,6 +836,40 @@ void poll_touch(void) {
     constexpr uint32_t HOME_TAP_MAX_MS = 600;
 
     const bool touch_down = bsp_touch_read(&p);
+
+    // Radio classifies a full gesture, then uses the same dispatch path as
+    // local buttons and BLE. An incomplete swipe must never confirm a row.
+    static bool radio_gesture = false;
+    static uint16_t radio_x = 0, radio_y = 0, radio_last_x = 0, radio_last_y = 0;
+    static uint16_t radio_max_move = 0;
+    static uint32_t radio_started = 0;
+    if (s_page == Page::Radio) {
+        if (touch_down && !touch_down_prev) {
+            radio_gesture = true;
+            radio_x = radio_last_x = p.x;
+            radio_y = radio_last_y = p.y;
+            radio_max_move = 0;
+            radio_started = millis();
+        } else if (touch_down && radio_gesture) {
+            radio_last_x = p.x;
+            radio_last_y = p.y;
+            const int move = max(abs(static_cast<int>(p.x) - radio_x), abs(static_cast<int>(p.y) - radio_y));
+            if (move > radio_max_move) radio_max_move = move;
+        } else if (!touch_down && touch_down_prev && radio_gesture) {
+            radio_gesture = false;
+            const int dx = static_cast<int>(radio_last_x) - radio_x;
+            const int dy = static_cast<int>(radio_last_y) - radio_y;
+            const uint32_t duration = millis() - radio_started;
+            if (abs(dx) >= 28 && abs(dx) > abs(dy)) dispatch_key(dx < 0 ? "right" : "left");
+            else if (abs(dy) >= 28) dispatch_key(dy < 0 ? "up" : "down");
+            else if (radio_max_move <= 12 && duration >= 800) dispatch_key("back");
+            else if (radio_max_move <= 12 && duration <= 600) dispatch_key("enter", "", radio_last_x, radio_last_y);
+        }
+        home_gesture_active = false;
+        touch_down_prev = touch_down;
+        return;
+    }
+    radio_gesture = false;
 
     if (s_page == Page::Gemini) {
         gemini_app_touch(touch_down, p.x, p.y);
@@ -1153,6 +1187,7 @@ extern "C" void bsp_app_state_json(JsonObject& app) {
         app.clear();
         app["id"] = companion_ui_active_app_name();
         app["state"] = "active";
+        if (s_page == Page::Radio) app["rc"] = companion_ui_radio_category();
         return;
     }
     if (s_page == Page::Racer) {

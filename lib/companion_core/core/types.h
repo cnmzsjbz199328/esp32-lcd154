@@ -34,6 +34,7 @@ struct Intent {
     int16_t x{0};
     int16_t y{0};
     uint32_t timestamp{0};
+    bool hasPoint{false};
 };
 
 // Screen dimensions for target (Waveshare 1.54" 240x240 LCD)

@@ -35,14 +35,24 @@ enum class RadioError : uint8_t {
     CONNECT_FAILED,   // socket/HTTP failure reaching the stream
     DECODE_FAILED,    // stream reached us but is not decodable audio
     STREAM_ENDED,     // a podcast episode ran to its end
-    NO_DECODER        // URL resolved, but no MP3 decoder is built in yet
+    NO_DECODER,       // URL resolved, but no MP3 decoder is built in yet
+    NO_NETWORK,
+    SERVER_ERROR,
+    STATION_OFFLINE,
+    TIMEOUT,
+    AUDIO_FAILED
 };
 
 inline const char* radioErrorText(RadioError e) {
     switch (e) {
-        case RadioError::RESOLVE_FAILED: return "RESOLVE FAILED";
-        case RadioError::CONNECT_FAILED: return "NO CONNECTION";
-        case RadioError::DECODE_FAILED:  return "BAD STREAM";
+        case RadioError::RESOLVE_FAILED:
+        case RadioError::SERVER_ERROR:   return "SERVER ERROR";
+        case RadioError::CONNECT_FAILED:
+        case RadioError::STATION_OFFLINE: return "STATION OFFLINE";
+        case RadioError::NO_NETWORK:     return "NO WIFI";
+        case RadioError::TIMEOUT:        return "TIMEOUT";
+        case RadioError::AUDIO_FAILED:   return "AUDIO ERROR";
+        case RadioError::DECODE_FAILED:  return "UNSUPPORTED STREAM";
         case RadioError::STREAM_ENDED:   return "EPISODE ENDED";
         case RadioError::NO_DECODER:     return "NO DECODER";
         case RadioError::NONE:
@@ -197,6 +207,7 @@ public:
     // it stays host-testable with no network or hardware attached.
 
     void beginConnect() {
+        ++m_connectionSequence;
         m_state = RadioPlaybackState::CONNECTING;
         m_lastError = RadioError::NONE;
         m_stateTime = 0.0f;
@@ -230,6 +241,8 @@ public:
     // Capped exponential backoff, so a station that is down does not turn into a
     // reconnect loop hammering the origin.
     float retryDelaySeconds() const { return m_retry.delaySeconds(); }
+    float retryRemainingSeconds() const { return m_retry.remainingSeconds(); }
+    uint32_t connectionSequence() const { return m_connectionSequence; }
 
     // True once an errored stream has waited out its backoff. The caller owns the
     // decision to actually reconnect.
@@ -268,7 +281,7 @@ public:
         // would hide the one fact worth showing. NO_DECODER is reported by the
         // resolve path, which is the only place that knows the URL was good.
         if (connectTimedOut()) {
-            onStreamError(RadioError::CONNECT_FAILED);
+            onStreamError(RadioError::TIMEOUT);
         }
 
         if (m_state == RadioPlaybackState::PLAYING) {
@@ -301,6 +314,7 @@ private:
     static constexpr float CONNECT_TIMEOUT_S = 15.0f;
 
     uint8_t            m_activeIndex{0};
+    uint32_t           m_connectionSequence{0};
     RadioView          m_view{RadioView::NOW_PLAYING};
     // Nothing is connected until the app asks for it, so the honest initial state
     // is STOPPED â€” RadioApp::onEnter() kicks off the first connect.

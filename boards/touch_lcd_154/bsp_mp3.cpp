@@ -38,7 +38,12 @@ TaskHandle_t s_feed_task = nullptr;
 DecoderShutdown s_shutdown;
 SpscByteRing s_ring;
 uint8_t* s_ring_buf = nullptr;
-// Written only by the feeder task, read only by the decode task.
+// Handed over by decode(), read by the feeder. s_feed_idle is written only by
+// the feeder. Both sides use seq_cst so the hand-back in decode() is a Dekker
+// handshake: decode() clears the source then reads idle; the feeder clears
+// idle then reads the source. Either decode() sees the feeder busy and waits,
+// or the feeder sees nullptr -- it can never pick up a source decode() has
+// already been told it is done with.
 std::atomic<Mp3Source*> s_feed_source{nullptr};
 std::atomic<bool> s_feed_idle{true};
 std::atomic<bool> s_feed_more{true};
@@ -60,10 +65,18 @@ std::atomic<uint32_t> s_rate{0};
 std::atomic<uint8_t> s_channels{0};
 std::atomic<uint32_t> s_bad_frames{0};
 std::atomic<uint32_t> s_starves{0};
+std::atomic<uint16_t> s_bitrate{0};
+std::atomic<uint32_t> s_buffer_bytes{0};
+std::atomic<Mp3Failure> s_failure{Mp3Failure::NONE};
 
 char s_requested_path[128]{};
+// The latest request; guarded by the audio-owner mutex.
 Mp3Source* s_requested_source = nullptr;
 core::AudioOwner s_requested_owner{core::AudioOwner::NONE};
+// The source task_entry took for decode(): set under the audio-owner mutex
+// when it is taken, cleared once decode() has handed it back from the feeder
+// and closed it. See bsp_mp3_source_busy().
+std::atomic<Mp3Source*> s_active_source{nullptr};
 
 uint8_t s_input[INPUT_SIZE]{};
 int16_t s_pcm[PCM_MAX_SAMPLES]{};
@@ -116,6 +129,9 @@ SdFileSource s_file_source;
 
 void reset_diagnostics()
 {
+    s_bitrate.store(0, std::memory_order_release);
+    s_buffer_bytes.store(0, std::memory_order_release);
+    s_failure.store(Mp3Failure::NONE, std::memory_order_release);
     s_frames.store(0, std::memory_order_release);
     s_rate.store(0, std::memory_order_release);
     s_channels.store(0, std::memory_order_release);
@@ -144,14 +160,15 @@ void feed_task_entry(void*)
 {
     uint8_t scratch[512];
     for (;;) {
-        Mp3Source* source = s_feed_source.load(std::memory_order_acquire);
+        // Busy before looking at the source (see s_feed_source).
+        s_feed_idle.store(false, std::memory_order_seq_cst);
+        Mp3Source* source = s_feed_source.load(std::memory_order_seq_cst);
         if (!source) {
+            s_feed_idle.store(true, std::memory_order_seq_cst);
             s_shutdown.park_if_requested(true);
-            s_feed_idle.store(true, std::memory_order_release);
             vTaskDelay(pdMS_TO_TICKS(5));
             continue;
         }
-        s_feed_idle.store(false, std::memory_order_release);
 
         const size_t space = s_ring.available_for_write();
         if (space == 0) {
@@ -162,6 +179,7 @@ void feed_task_entry(void*)
         const size_t got = source->read(scratch, want);
         if (got > 0) {
             s_ring.push(scratch, got);
+            s_buffer_bytes.store(static_cast<uint32_t>(RING_BYTES - s_ring.available_for_write()), std::memory_order_release);
             continue;
         }
         if (source->more()) {
@@ -178,6 +196,7 @@ Mp3State decode(Mp3Source* source, core::AudioOwner owner)
 {
     reset_diagnostics();
     if (!source || !bsp_audio_ready()) {
+        s_failure.store(Mp3Failure::AUDIO, std::memory_order_release);
         return Mp3State::ERROR_AUDIO;
     }
 
@@ -188,7 +207,7 @@ Mp3State decode(Mp3Source* source, core::AudioOwner owner)
     s_ring.reset();
     s_feed_more.store(true, std::memory_order_release);
     s_feed_failed.store(false, std::memory_order_release);
-    s_feed_source.store(source, std::memory_order_release);
+    s_feed_source.store(source, std::memory_order_seq_cst);
 
     s_state.store(Mp3State::PLAYING, std::memory_order_release);
     Mp3State result = Mp3State::PLAYING;
@@ -212,6 +231,7 @@ Mp3State decode(Mp3Source* source, core::AudioOwner owner)
             read_ptr = s_input;
             const size_t read = s_ring.pop(s_input + bytes_left,
                                           INPUT_SIZE - bytes_left);
+            s_buffer_bytes.store(static_cast<uint32_t>(s_ring.available_for_read()), std::memory_order_release);
             if (read > 0) {
                 bytes_left += read;
                 consecutive_starves = 0;
@@ -220,6 +240,7 @@ Mp3State decode(Mp3Source* source, core::AudioOwner owner)
                     s_starves.fetch_add(1, std::memory_order_relaxed);
                     if (++consecutive_starves > STARVE_LIMIT) {
                         Serial.println("[mp3] source starved for 5 seconds");
+                        s_failure.store(Mp3Failure::TIMEOUT, std::memory_order_release);
                         result = Mp3State::ERROR_DECODE;
                         break;
                     }
@@ -237,6 +258,7 @@ Mp3State decode(Mp3Source* source, core::AudioOwner owner)
             bytes_left = 0;
             if (++consecutive_failures > 32) {
                 Serial.println("[mp3] no MP3 sync word after 32 refills");
+                s_failure.store(Mp3Failure::UNSUPPORTED, std::memory_order_release);
                 result = Mp3State::ERROR_DECODE;
                 break;
             }
@@ -261,6 +283,7 @@ Mp3State decode(Mp3Source* source, core::AudioOwner owner)
             }
             if (++consecutive_failures > 64) {
                 Serial.printf("[mp3] sustained decode failure (%d)\n", error);
+                s_failure.store(Mp3Failure::UNSUPPORTED, std::memory_order_release);
                 result = Mp3State::ERROR_DECODE;
                 break;
             }
@@ -270,6 +293,7 @@ Mp3State decode(Mp3Source* source, core::AudioOwner owner)
 
         MP3FrameInfo info{};
         MP3GetLastFrameInfo(s_decoder, &info);
+        s_bitrate.store(static_cast<uint16_t>(info.bitrate / 1000), std::memory_order_release);
         if (info.outputSamps <= 0 || info.nChans < 1 || info.nChans > 2 ||
             info.samprate <= 0) {
             continue;
@@ -308,10 +332,13 @@ Mp3State decode(Mp3Source* source, core::AudioOwner owner)
     // (task_entry's SD path, companion_ui.cpp's network path) may close or
     // free it right after decode() returns, and it must not still be
     // touched from the feeder task's thread by then.
-    s_feed_source.store(nullptr, std::memory_order_release);
-    while (!s_feed_idle.load(std::memory_order_acquire)) {
+    s_feed_source.store(nullptr, std::memory_order_seq_cst);
+    while (!s_feed_idle.load(std::memory_order_seq_cst)) {
         vTaskDelay(pdMS_TO_TICKS(1));
     }
+    if (result == Mp3State::ERROR_OPEN) s_failure.store(source->failure(), std::memory_order_release);
+    if (result == Mp3State::ERROR_AUDIO) s_failure.store(Mp3Failure::AUDIO, std::memory_order_release);
+    s_buffer_bytes.store(0, std::memory_order_release);
     // Now the only task touching `source` -- safe to close it here rather
     // than leaving that to the caller, so a stopped network source's
     // connection actually drops immediately instead of staying open until
@@ -360,7 +387,7 @@ Mp3State decode(Mp3Source* source, core::AudioOwner owner)
 void task_entry(void*)
 {
     for (;;) {
-        const uint32_t requested = s_play_seq.load(std::memory_order_acquire);
+        uint32_t requested = s_play_seq.load(std::memory_order_acquire);
         if (requested == s_done_seq.load(std::memory_order_acquire)) {
             s_shutdown.park_if_requested(false);
             vTaskDelay(pdMS_TO_TICKS(20));
@@ -376,9 +403,17 @@ void task_entry(void*)
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
+        // Bind the sequence and source under the same mutex. A newer request
+        // may have arrived since the idle check above.
+        requested = s_play_seq.load(std::memory_order_acquire);
+        if (requested == s_done_seq.load(std::memory_order_acquire)) {
+            xSemaphoreGive(bsp_audio_owner_mutex());
+            continue;
+        }
         memcpy(path, s_requested_path, sizeof(path));
         source = s_requested_source;
         owner = s_requested_owner;
+        s_active_source.store(source, std::memory_order_seq_cst);
         s_stop_requested.store(false, std::memory_order_release);
         xSemaphoreGive(bsp_audio_owner_mutex());
 
@@ -392,12 +427,14 @@ void task_entry(void*)
         } else {
             result = Mp3State::ERROR_OPEN;
         }
+        // decode() returned: the feeder has let go of `source` and it is closed.
+        s_active_source.store(nullptr, std::memory_order_seq_cst);
 
-        s_done_seq.store(requested, std::memory_order_release);
-        release_owner_if_current(requested, owner);
         if (s_play_seq.load(std::memory_order_acquire) == requested) {
             s_state.store(result, std::memory_order_release);
         }
+        s_done_seq.store(requested, std::memory_order_release);
+        release_owner_if_current(requested, owner);
     }
 }
 
@@ -553,6 +590,29 @@ bool bsp_mp3_stop(core::AudioOwner owner)
     return true;
 }
 
+bool bsp_mp3_source_busy(const Mp3Source* source)
+{
+    if (!source) return false;
+    // A source is referenced only (a) as the latest request while it has not
+    // finished (play_seq != done_seq; task_entry may still pick it up), or
+    // (b) as the one decode() is running on, until decode() has taken it back
+    // from the feeder and closed it. Both are written under this mutex or
+    // before done_seq moves, and only request_play() -- i.e. the caller's own
+    // thread -- can make `source` the latest request again. So a false answer
+    // stays false until that caller requests it, and the caller may reset it.
+    // If the mutex is not available, answer busy: never a false "free".
+    if (!bsp_audio_owner_mutex() ||
+        xSemaphoreTake(bsp_audio_owner_mutex(), pdMS_TO_TICKS(100)) != pdTRUE) {
+        return true;
+    }
+    const bool pending = s_requested_source == source &&
+                         s_play_seq.load(std::memory_order_seq_cst) !=
+                             s_done_seq.load(std::memory_order_seq_cst);
+    const bool decoding = s_active_source.load(std::memory_order_seq_cst) == source;
+    xSemaphoreGive(bsp_audio_owner_mutex());
+    return pending || decoding;
+}
+
 Mp3State bsp_mp3_state(void) { return s_state.load(std::memory_order_acquire); }
 core::AudioOwner bsp_mp3_owner(void) { return s_owner.load(std::memory_order_acquire); }
 
@@ -563,6 +623,14 @@ core::AudioOwner bsp_mp3_take_resume_owner(void)
 }
 
 uint32_t bsp_mp3_frames_decoded(void) { return s_frames.load(std::memory_order_acquire); }
+uint16_t bsp_mp3_bitrate_kbps(void) { return s_bitrate.load(std::memory_order_acquire); }
+uint8_t bsp_mp3_buffer_percent(void) {
+    const uint32_t bytes = s_buffer_bytes.load(std::memory_order_acquire);
+    return static_cast<uint8_t>((bytes > RING_BYTES ? RING_BYTES : bytes) * 100U / RING_BYTES);
+}
+Mp3Failure bsp_mp3_failure(void) { return s_failure.load(std::memory_order_acquire); }
+uint32_t bsp_mp3_play_sequence(void) { return s_play_seq.load(std::memory_order_acquire); }
+uint32_t bsp_mp3_done_sequence(void) { return s_done_seq.load(std::memory_order_acquire); }
 uint32_t bsp_mp3_sample_rate(void) { return s_rate.load(std::memory_order_acquire); }
 uint8_t bsp_mp3_channels(void) { return s_channels.load(std::memory_order_acquire); }
 uint32_t bsp_mp3_bad_frames(void) { return s_bad_frames.load(std::memory_order_acquire); }
