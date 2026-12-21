@@ -17,6 +17,7 @@
 #include "net/http_stream.h"
 #include "render/gfx_canvas.h"
 #include "services/http_json.h"
+#include "../boards/touch_lcd_154/es8311_volume.h"
 
 void test_track_is_fixed_and_wraps_distances();
 void test_game_counts_laps_and_freezes_after_finish();
@@ -331,6 +332,31 @@ void test_radio_resolve_parser_joins_relative_urls_and_rejects_overflow() {
         json, "https://worker.example", result));
 }
 
+// REGISTER 0X32 above 0xBF is digital gain, which clipped loud radio and music.
+void test_es8311_volume_never_exceeds_0db_and_round_trips() {
+    TEST_ASSERT_EQUAL_UINT8(0x00, es8311_volume::reg_for_percent(0));
+    TEST_ASSERT_EQUAL_UINT8(0x00, es8311_volume::reg_for_percent(-5));
+    TEST_ASSERT_EQUAL_UINT8(0xBF, es8311_volume::reg_for_percent(100));
+    TEST_ASSERT_EQUAL_UINT8(0xBF, es8311_volume::reg_for_percent(250));
+    TEST_ASSERT_EQUAL_UINT8(0xBF - 80, es8311_volume::reg_for_percent(1));   // -40 dB
+    TEST_ASSERT_EQUAL_UINT8(0xBF - 20, es8311_volume::reg_for_percent(75));  // -10 dB
+
+    uint8_t previous = 0;
+    for (int pct = -10; pct <= 110; ++pct) {
+        const uint8_t reg = es8311_volume::reg_for_percent(pct);
+        TEST_ASSERT_TRUE(reg <= 0xBF);
+        TEST_ASSERT_TRUE(reg >= previous);  // louder never maps lower
+        previous = reg;
+        if (pct >= 1 && pct <= 100) {
+            const int back = es8311_volume::percent_for_reg(reg);
+            TEST_ASSERT_TRUE(back >= pct - 1 && back <= pct + 1);
+        }
+    }
+    TEST_ASSERT_EQUAL_INT(0, es8311_volume::percent_for_reg(0x00));
+    TEST_ASSERT_EQUAL_INT(100, es8311_volume::percent_for_reg(0xFF));
+    TEST_ASSERT_EQUAL_INT(1, es8311_volume::percent_for_reg(0x01));
+}
+
 } // namespace
 
 void setUp() {}
@@ -343,6 +369,7 @@ int main(int, char**) {
     RUN_TEST(test_all_phase_one_apps_render_on_240_panel);
     RUN_TEST(test_weather_parser_accepts_worker_nested_payload);
     RUN_TEST(test_audio_buffer_and_analyzer_are_bounded);
+    RUN_TEST(test_es8311_volume_never_exceeds_0db_and_round_trips);
     RUN_TEST(test_audio_arbiter_rejects_lower_priority_and_reports_tts_resume);
     RUN_TEST(test_companion_key_mapping_matches_touch_intents);
     RUN_TEST(test_reminder_touch_and_key_actions_are_equivalent);

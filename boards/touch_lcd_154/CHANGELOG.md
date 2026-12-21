@@ -81,6 +81,23 @@ native 52/52、镜像检查与 Key 扫描通过；镜像 2538119e…（1,999,376
 （含 http↔https 与连续快速换台）无 assert/重启，feed_hwm 最低 3116/8192，之后 Gemini 一次握手
 Ready。`bbc_global_podcast` 经代理 5 秒内仍无音频（decode error），是电台侧问题，未处理。
 
+播放破音：音量超过 75 后，DAC 会对信号加数字增益。ES8311 的 REGISTER 0X32 每步 0.5 dB，
+0xBF 为 0 dB，0xFF 为 +32 dB（手册 rev 10.0 第 25 页）。原驱动
+`es8311_voice_volume_set()` 把 0..100 线性铺满 0x00..0xFF，所以 80 ≈ +6 dB，90 ≈ +19 dB，
+100 = +32 dB。Gemini 音量工具也允许设到 100。电台和音乐节目本身接近满幅，增益一加就在
+DAC 内削顶，听起来就是刺耳的破音。现改由 `es8311_volume.h` 换算并直接写寄存器：
+100% = 0 dB，任何设置都不会超过 0 dB；1..100% 在 -40..0 dB 之间按 dB 线性分布，0% 为
+寄存器最低档。读回时返回最后设置的百分比，Gemini 写后读回仍然一致。**同一个数值会比以前
+小**：默认 75 现在是 -10 dB，以前的 75 相当于现在的 100。
+已验证：native 53/53（新增“不超过 0 dB / 单调 / 可读回”测试）；Gemini host 测试有一次
+`test_link` 超时，之后连跑 3 次都通过；clean 构建 RAM 102,024 B、Flash 1,999,229 B；镜像
+d53d7ebb…（1,999,600 B）Key 扫描通过，只写入 COM10/app0，回读一致，otadata 未变；
+自检 10 PASS / 4 WARN / 0 FAIL，串口显示 `volume 75% -> DAC 0xAB (-10.0 dB)`。
+写入后的第一次开机，首次音频初始化遇到 ES8311 无应答，自检中重新初始化成功；之后 3 次重启
+均未复现。
+未验证：破音是否消失，需要人耳在 100% 播放电台确认。如果 0 dB 仍然破音，就是功放或喇叭
+本身过载，应把 `kRegZeroDb` 的上限再往下调。
+
 The Home entry at index 6 is now Gemini Agent: Gemini Live voice and text
 chat with subtitles, brightness/volume/status/orientation/records/app/WiFi-scan
 tools, three API key slots with project-grouped cooldowns, at most two
