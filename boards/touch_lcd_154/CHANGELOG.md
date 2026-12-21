@@ -1,5 +1,51 @@
 # [Unreleased] - 2026-08-20
 
+## Radio P1 分类浏览与播放页 — 2026-12-22
+
+用户确认概念图后明确要求启动 P1，覆盖此前 P0 阶段门槛；BBC 播放故障继续记为未解决。
+Radio 进入 NEWS / PODCAST / MUSIC 分类列表，点行直接播放；浏览高亮与播放中的台分开。
+底部播放条进入播放页，返回先回列表、再回主页。BOOT 可逐项跨类别，KEY 确认/长按返回；
+触摸在抬起后分类并经 dispatch_key，无坐标 TAP 仍为确认，单键板保留 2 秒自动确认。
+
+播放页显示按文字宽度截断的台名、实际 MP3 参数、编码缓冲水位、ASCII episodeTitle、
+真实状态/错误与 RetryPolicy 倒计时。WAITS 是饥饿等待次数。首个 PCM 前保持 CONNECTING，
+连接代际及解码序号防止旧流/旧 resolve 污染当前台；音频所有权释放后仍能接到终止错误。
+BLE 只加 rc，未修改 Worker、频谱或音量上限。
+
+验证：native 57/57；Gemini core 333897 / link 2539 / backlight；clean build RAM 103528 B、
+Flash 2005881 B；Key 扫描通过。镜像 2006240 B，SHA256
+`a803c93f84240a86deb762676073226c60f35c1e5e61f5a830240b49e203e70a`。
+重新核对 COM10 USB/MAC、分区和活动 app0 后只写 0x10000，回读一致、otadata 未变；
+NVS 未读写。启动自检 10 PASS / 4 WARN / 0 FAIL。
+
+BLE 分类/选台/暂停/恢复/两级返回通过，Radio Paradise 输出 44100 Hz、双声道、128 kbps；
+Radio state.get 响应 196–199 B。20 次 MUSIC 类内切台无 assert/panic/重启，
+不代表 P0 http↔https 或 6 台各 30 秒验收通过。BBC 播客负例进入 TIMEOUT 并按退避重试，
+未伪报 PLAYING。RadioTask 最低剩余栈 992/8192 B、feeder 2544/8192 B。
+BOOT/KEY 同义输入经 BLE 复现；实体按钮、触摸仍未人工测试，画面未经人工确认。
+代码在 feat/radio-p1-ui，保留继承的 P0 未提交改动，无新增提交或推送。
+证据：`C:\Users\tj169\esp32-lcd154-images\gemini-0.24.0-radio-p1-a803c93f\`
+内构建/主机测试、启动/运行串口、BLE 和写入回读日志。
+
+## Radio P0 接手验收（未通过，未提交）— 2026-12-22
+
+接手原 agent 的 HTTPS 根证书校验、共享证书索引只安装一次、网络源槽位生命周期保护
+和 600 ms 切台防抖改动。clean build 成功（RAM 103232 B，Flash 2001077 B）；
+native 53/53、Gemini core 333897 / link 2541 / backlight、Key 扫描通过。
+镜像 SHA256 `6ad9c7d150a281106b4a08ca4f1339568afcecdad86244f4b82a6e8510a2220a`
+（2001440 B）核对 USB/MAC、16 MB、实际分区和活动 app0 后，只写 COM10 的 0x10000；
+应用回读一致、otadata 未变，未读取或擦除 NVS。
+
+串口验收未通过：BBC World Service 在连续播放满 30 秒前出现 sustained decode failure (-6)，
+结束时 96192 PCM frames、74 bad frames、129 starves；BBC Global News 播客仍然
+0 PCM、5 秒饥饿后 decode error。RadioTask 最低剩余栈 1224/8192 B，feeder
+2536/8192 B。采集窗口无 assert/重启，但未做 20 次切台，不能认定竞态修复已通过真机验收。
+按任务书的失败停止要求暂停，P1 未开始；其余 4 台和不受信任根证书拒绝测试未做，
+画面未经人工确认。未确定 BBC 解码失败根因，也未做回滚对照。
+证据：`C:\Users\tj169\esp32-lcd154-images\gemini-0.24.0-radio-p0-6ad9c7d1\`
+内 `serial_p0.log`、写入/回读日志、`VERIFICATION.txt` 与 `SHA256SUMS`。
+回滚镜像 `gemini-0.24.0-volume-cap-d53d7ebb` 保留；设备暂留 P0 镜像，已退出 Radio。
+
 ## Gemini Agent replaces XiaoZhi (board version 0.24.0) — 2026-12-21
 
 用户首轮反馈：歌曲播放成功；播放后重进 Gemini 报内存不足，语音调暗屏幕提示不支持。

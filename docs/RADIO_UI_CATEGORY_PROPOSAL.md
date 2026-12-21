@@ -1,8 +1,57 @@
 # Radio：UI 与电台类别优化方案
 
-状态：提案，未实施。日期 2026-12-21，分支 `fix/radio-stream-crash`。
-前提：本分支已修复两处崩溃（feeder 栈溢出、HTTPClient 复用旧连接），设备镜像 `2538119e`。
-本文只写方案，没有改任何代码。
+状态：用户明确要求继续 P1 后，P1 已实现并烧录，主机及 BLE 检查通过；触摸、实体按键和画面待人工确认。P0 的 BBC 播放问题未解决。更新 2026-12-22，分支 `feat/radio-p1-ui`，未提交。
+提案时的前提：已修复两处崩溃（feeder 栈溢出、HTTPClient 复用旧连接），当时设备镜像 `2538119e`。
+原文为提案，以下正文保留提案时的背景和分阶段设计。
+
+## P1 实施与验收记录（2026-12-22）
+
+用户在概念图确认后明确要求“现在开始 P1”，覆盖原阶段顺序；不把此前 BBC 播放失败改写为已解决。
+
+- 分类浏览页：NEWS / PODCAST / MUSIC，浏览高亮与当前播放分离，点行或确认开始播放。
+  底部播放条进入播放页，播放页返回先回列表，再返回主页。
+- 真实 MP3 码率、采样率、声道、编码缓冲水位、ASCII episodeTitle、状态、错误与 RetryPolicy 倒计时。
+  未取得参数时显示 Audio info pending。WAITS 是饥饿等待次数，不是丢帧数。
+- 首个 PCM 输出前保持 CONNECTING；连接代际及解码请求序号避免旧结果覆盖新台。
+  解码任务交还所有权后仍接收终止错误，不能继续显示 PLAYING。
+- 触摸完整按下/抬起后分类，TAP 带坐标，三路输入经 dispatch_key。BOOT 逐项可跨类别，
+  KEY 确认、长按返回；单键板仍保留 2 秒自动确认，当前触摸板关闭自动确认。
+- native 57/57（新增 4 项 Radio 行为测试），Gemini core 333897 / link 2539 / backlight 通过。
+  clean build RAM 103528 B、Flash 2005881 B；镜像 2006240 B，Key 扫描通过。
+- 镜像 SHA256：`a803c93f84240a86deb762676073226c60f35c1e5e61f5a830240b49e203e70a`。
+  重新核对 COM10 USB/MAC、16 MB、实际分区和活动 app0，仅写 0x10000，回读一致、otadata 未变；
+  NVS 未读取或擦除。启动自检 10 PASS / 4 WARN / 0 FAIL。
+- 真机 BLE 分类/选台/暂停/恢复/两级返回通过，Radio Paradise 输出 44100 Hz / 双声道 / 128 kbps。
+  Radio state.get 响应 196–199 B；20 次 MUSIC 类内切台后正常返回，采集窗口无 assert/panic/重启。
+  这不等于 P0 http↔https、6 台各播放 30 秒验收通过。
+- 已知失败 BBC 播客作为负例：0 PCM、5 秒饥饿后进入 ERROR_STATE/TIMEOUT（state=4、err=9），
+  随后按退避重试进入 CONNECTING，未伪报 PLAYING。RadioTask 最低剩余栈 992/8192 B，
+  feeder 2544/8192 B。
+- BLE down/enter/back 语义路径通过，不能冒充实体按键已测。**触摸/实体按键未人工验收，画面未经人工确认。**
+  未修改 Worker、频谱、音量上限或实现 P2/P3。P0 的其他验收缺口保留。
+- 分支 feat/radio-p1-ui 继承 P0 未提交修改，HEAD 仍为 7794fcf；无新增提交、推送或合并。
+
+证据目录：`C:\Users\tj169\esp32-lcd154-images\gemini-0.24.0-radio-p1-a803c93f\`，
+含 build_p1_clean.log、native_p1.log、serial_boot.log、serial_p1.log、ble_navigation.log、
+ble_button_equivalent.log、ble_switches.log、ble_error.log、设备/分区/写入/回读日志及 SHA256SUMS。
+
+## P0 接手记录（历史）
+
+2026-12-22 接手记录：原 Claude agent 因额度限制停止后，Codex 创建交接目录的
+`TAKEOVER.lock` 并继续 P0 验证。clean build、native 53/53、Gemini core 333897 /
+link 2541 / backlight 和 Key 扫描通过。P0 镜像 SHA256
+`6ad9c7d150a281106b4a08ca4f1339568afcecdad86244f4b82a6e8510a2220a`，
+只写 COM10/app0，应用回读一致，otadata 未变，未读取或擦除 NVS。
+BBC World Service 出现 `sustained decode failure (-6)`（96192 PCM frames、74 bad frames、
+129 starves），BBC Global News 播客 0 PCM、5 秒饥饿后 decode error。
+6 台各播放 30 秒的验收未通过，按原任务书停止，未开始 P1，未提交。
+RadioTask 栈最低剩余 1224/8192 B，feeder 2536/8192 B；采集窗口未见 assert/重启，
+不能据此认定 20 次切台测试通过。其余 4 台、20 次切台、错误根证书拒绝测试均未做，
+画面未经人工确认。证据目录：
+`C:\Users\tj169\esp32-lcd154-images\gemini-0.24.0-radio-p0-6ad9c7d1\`
+（`serial_p0.log`、设备/分区核对、写入、回读日志及 `SHA256SUMS`）。
+
+
 
 ---
 
