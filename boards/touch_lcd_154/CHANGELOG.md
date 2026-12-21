@@ -54,6 +54,33 @@ Google Search 默认关闭：8de8ecc7 每次进入都在 WebSocket 连上、发�
 （1,999,424 B）检查与 Key 扫描 PASS；已只写 COM10/app0，回读一致，otadata 未变，
 自检 10 PASS / 4 WARN / 0 FAIL。先给选项的流程仍未在真机上观察到（§13.15）。
 
+Radio 选台后重启：不是内存泄漏，是 `mp3_feed` 任务栈溢出。flash 中的 core dump
+（来自当时的 cafcbc5c，ELF 哈希一致）显示双重异常，崩溃任务为 mp3_feed，4,080 B 栈
+全部用尽；栈上调用链为 HttpMp3Source::read → HttpStreamClient::open → HTTPClient::GET →
+WiFiClientSecure::connect → mbedtls_ssl_handshake → ECDSA P-384 服务端密钥交换验签。
+HttpMp3Source 在第一次 read() 时才建立连接，db6b8e0 把读取移到 4 KB 的 feeder 任务后，
+HTTPS 电台的 TLS 握手也随之在 4 KB 栈上进行，只有用 ECDSA 证书的电台会溢出。
+mp3_feed 栈改为 8 KB（与做同类 HTTPS 请求的 companion_radio 相同，MP3 工作任务在打开
+Gemini 前仍会释放），`[mp3] end` 行增加 feeder 栈低水位 `feed_hwm`。AAC 在 16 KB 的
+解码任务上建连，不受影响。native 52/52、clean 构建（Flash 1,999,105 B）、镜像检查与
+Key 扫描通过；镜像 bab94222…（1,999,472 B）已只写 COM10/app0，回读一致，otadata 未变，
+自检 10 PASS / 4 WARN / 0 FAIL。真机上 HTTPS 电台握手后 `feed_hwm=3124/8192`，
+即实际用了约 5 KB，证实 4 KB 不够，栈溢出已消除。
+
+但随后换台仍重启，是另一个问题：`assert failed: xQueueGenericSend`，tcpip_thread 在为
+mp3_feed 新建连接时发现该任务的 lwIP 信号量已被改写（第二份 core dump，ELF 哈希一致）。
+同一时刻 mp3_feed 在用普通 `WiFiClient` 连接一个 HTTPS 地址。原因在 Arduino-ESP32
+2.0.17 的 HTTPClient：连接已断开时 `end()` 不会丢弃旧 `WiFiClient`；
+`HttpStreamClient::close()` 对已结束或失败的流又根本不调用 `end()`。于是同一个 Radio 槽位
+从 http 电台换到 https 电台时，`TLSTraits::verify()` 把旧的普通 `WiFiClient` 强转为
+`WiFiClientSecure` 并 `setInsecure()`，越界写坏相邻堆内存。HttpStreamClient 现在每次
+`open()` 新建 HTTPClient，失败、结束或关闭时由当前使用它的任务释放，不再跨流复用。
+companion 其他服务每次请求都用局部 HTTPClient，不受影响。clean 构建 Flash 1,999,017 B、
+native 52/52、镜像检查与 Key 扫描通过；镜像 2538119e…（1,999,376 B）已只写 COM10/app0，
+回读一致，otadata 未变，自检 10 PASS / 4 WARN / 0 FAIL。随后 10 分钟串口中用户换台 17 次
+（含 http↔https 与连续快速换台）无 assert/重启，feed_hwm 最低 3116/8192，之后 Gemini 一次握手
+Ready。`bbc_global_podcast` 经代理 5 秒内仍无音频（decode error），是电台侧问题，未处理。
+
 The Home entry at index 6 is now Gemini Agent: Gemini Live voice and text
 chat with subtitles, brightness/volume/status/orientation/records/app/WiFi-scan
 tools, three API key slots with project-grouped cooldowns, at most two

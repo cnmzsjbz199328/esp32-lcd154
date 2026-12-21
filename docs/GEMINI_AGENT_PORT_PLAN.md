@@ -1,6 +1,6 @@
 # Gemini Agent 移植与小智替换计划
 
-日期：2026-12-21。状态：**歌曲播放及播放后退出 Music 重进 Gemini 已获用户确认，f2938938 串口亦有一次 Ready 证据。亮度的 PWM 写后同步回归已通过，新版实际调暗待用户确认（未测，见 §13.12～§13.13）。当前设备为 cafcbc5c（工具屏障修复 + 先给选项再执行，Google Search 默认关闭），已只写 app0、回读一致并通过启动自检，一次连接到 Ready 并完成一个回合；8de8ecc7 因声明 Google Search 在 setup 后被以“限额”关闭（见 §13.15）。选项流程真机未观察到，回滚镜像 28cefd55。**
+日期：2026-12-21。状态：**歌曲播放及播放后退出 Music 重进 Gemini 已获用户确认，f2938938 串口亦有一次 Ready 证据。亮度的 PWM 写后同步回归已通过，新版实际调暗待用户确认（未测，见 §13.12～§13.13）。当前设备为 2538119e：cafcbc5c（工具屏障修复 + 先给选项再执行，Google Search 默认关闭；一次连接到 Ready 并完成一个回合）加 Radio 的 mp3_feed 栈 8 KB 与 HTTPClient 不跨流复用两项修复（§13.16～§13.17，串口显示换台 17 次无重启），已只写 app0、回读一致并通过启动自检；8de8ecc7 因声明 Google Search 在 setup 后被以“限额”关闭（见 §13.15）。选项流程真机未观察到，回滚镜像 28cefd55。**
 
 ## 1. 用户目标和边界
 
@@ -615,5 +615,46 @@ Radio/Music 能否再次正常获取音频；亮度/音量工具与 Settings 页
   这一回合没有出现 `options offered`，用户说了什么不在日志中；先给选项的流程仍未在真机上观察到。
 - 已知日志问题（既有，未修）：链路任务的串口行有时丢字节（如 `heap before tls:` 后的数值、`connected in` 截断、
   `server closed` 整行缺失）；只影响诊断，不影响功能。
+
+### 13.16 Radio 选台后重启：mp3_feed 栈溢出（2026-12-21 22:11～22:21）
+
+- 用户反馈 Radio 点开具体电台后容易死机重启，问是否内存泄漏。只读 COM10 的 coredump 分区（0xFF0000，64 KB），
+  存仓库外 `diag-radio-20261221-221138\`，Key 扫描 PASS 后再解析，只输出地址、寄存器、任务名。
+- core dump 来自 cafcbc5c（应用 ELF sha256 前缀 `040ee1d53bc92418` 与存档 firmware.elf 一致）；
+  EXCCAUSE 66（伪原因：双重异常），崩溃任务 `mp3_feed`，栈 4,080 B 中未触及的 0xa5 填充为 0，即栈用尽。
+  栈上返回地址经 addr2line：feed_task_entry → HttpMp3Source::read → HttpStreamClient::open → HTTPClient::GET →
+  WiFiClientSecure::connect → mbedtls_ssl_handshake → ssl_parse_server_key_exchange → ECDSA P-384 验签。
+  不是内存泄漏，与 Gemini 改动无关；db6b8e0 把网络读取移到 4 KB feeder 后，懒连接的 TLS 握手也在该栈上进行。
+- 修复：`FEED_STACK_BYTES` = 8192（同 companion_radio）；`[mp3] end` 行加 `feed_hwm=<最低剩余>/<总量>`。
+  AAC 在 16 KB 解码任务上建连，未改。native 52/52；clean 构建 RAM 102,776 B、Flash 1,999,105 B；
+  镜像检查/Key 扫描 PASS；镜像 `gemini-0.24.0-mp3feed-stack-bab94222\`（1,999,472 B）。
+- 按 §11 持续授权只写 COM10/app0：设备/分区核对通过，回读一致，otadata 未变，自检 10 PASS / 4 WARN / 0 FAIL；
+  证据 `verify-mp3feed-20261221-221907\`。
+- 用户随后反馈仍不正常退出。串口（Key 扫描 PASS）：HTTPS 代理电台握手后 `feed_hwm=3124/8192`（用约 5,068 B，
+  证实 4 KB 不足，栈溢出已消除）；换到下一台时 `assert failed: xQueueGenericSend queue.c:832` 后重启，
+  回溯为 tcpip_thread → lwip_netconn_do_newconn → sys_sem_signal。
+
+### 13.17 Radio 换台后重启：HTTPClient 跨流复用导致堆越界（2026-12-21 22:24～22:35）
+
+- 第二份 core dump（`diag-radio-20261221-221138\second\`，Key 扫描 PASS，ELF 哈希前缀 `dd937a599af8afc6` 与 bab94222 一致）：
+  崩溃任务 tiT；其 api_msg（0x3fccd378）位于 mp3_feed 栈内，即请求来自 mp3_feed；该任务的 lwIP 线程信号量
+  指向的句柄已是未对齐的 0x3fcc9601（堆内容被改写）。同一时刻 mp3_feed 正经 HTTPClient::connect →
+  **普通 `WiFiClient::connect`** → socket() 建连，而 mp3_decode 在同一个源对象上等数据，刚选的台是 HTTPS 地址。
+- 原因（Arduino-ESP32 2.0.17 `HTTPClient.cpp`）：`disconnect()` 仅在 `connected()` 时才清 `_client`/`_tcpDeprecated`；
+  `HttpStreamClient::close()` 又只在 `m_open` 时调 `end()`（流已结束/失败时不调）。槽位里的 HTTPClient 因此保留旧的
+  普通 WiFiClient；下次 `begin()` 一个 https 地址时 `connect()` 复用它，`TLSTraits::verify()` 将其
+  `static_cast<WiFiClientSecure&>` 并 `setInsecure()`，写出对象末尾，破坏相邻堆块（此处是 mp3_feed 的信号量）。
+- 修复：`HttpStreamClient` 改持 `std::unique_ptr<HTTPClient>`，每次 `open()` 在建连的任务上新建；GET/begin 失败、
+  `read()` 发现流结束或读失败时由正在使用它的任务立即释放；`close()` 仍只拆已打开的流（open 进行中 `m_open` 为假，
+  不跨任务释放）。companion 其他服务每次请求都用局部 HTTPClient，未改。
+- clean 构建 RAM 102,024 B、Flash 1,999,017 B；`pio test -e native` 52/52（须 MSYS2 mingw64 在 PATH 最前，
+  否则重新编译时 g++ 静默失败，属环境问题）；镜像检查/Key 扫描 PASS；镜像 `gemini-0.24.0-httpstream-2538119e\`（1,999,376 B）。
+- 按 §11 持续授权只写 COM10/app0：设备/分区核对通过，写入哈希校验通过，回读一致，otadata 未变，
+  自检 10 PASS / 4 WARN / 0 FAIL；证据 `verify-httpstream-20261221-223327\`。
+- 真机串口（10 分钟被动采集，Key 扫描 PASS）：用户在 Radio 中切换 17 次电台，含多次 http↔https 及连续快速换台，
+  全程只有开机一次 `rst:`，无 assert/panic/重启；`feed_hwm` 最低 3116/8192。之后打开 Gemini：先释放空闲 MP3 工作任务，
+  一次握手 Ready 并完成一个回合。为不打断用户使用，未再读 coredump；以串口无重启为据。
+  另：`bbc_global_podcast`（经代理）仍在 5 秒内收不到音频而 `decode error`，属该电台/代理的功能问题，不是崩溃，未处理。
+- 仍存的较窄竞争（未改）：companion_ui 只用两个槽位交替；若 HTTPS 建连阻塞期间连续换台两次，UI 可能重置后端仍在用的槽位。
 
 开发启动后在此记录结果，不把本次计划调查改写成已完成移植。
